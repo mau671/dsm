@@ -881,6 +881,7 @@ struct msi_txn_deferred {
 /* Marca interna del mensaje reencolado que ya tiene el turno reservado: el
  * worker lo atiende sin volver a competir por busy. No viaja en el cable. */
 #define DSM_FLAG_TXN_OWNER (1u << 6)
+#define MSI_TXN_DEFERRED_MAX 8u
 
 static void txn_deadline(struct timespec *deadline, uint32_t timeout_ms)
 {
@@ -915,6 +916,7 @@ static msi_txn_deferred_t *txn_select_locked(dsm_ctx_t *ctx, uint32_t page,
         defer = q->defer_head;
         q->defer_head = defer->next;
         if (!q->defer_head) q->defer_tail = NULL;
+        if (q->defer_len > 0) q->defer_len--;
         defer->next = NULL;
         ctx->msi.dir[page].busy = 1;
     } else if (q->wait_head) {
@@ -1001,6 +1003,13 @@ static int home_txn_acquire(dsm_ctx_t *ctx, uint32_t page,
     }
 
     if (defer_msg) {
+        /* La cola no puede crecer sin cota: un flujo de PAGE_MOVE/WRITEBACK
+         * hacia una página con el turno ocupado consumiría memoria hasta el
+         * agotamiento. El emisor recibe BUSY y reintenta. */
+        if (q->defer_len >= MSI_TXN_DEFERRED_MAX) {
+            pthread_mutex_unlock(&ctx->msi.txn_mu);
+            return DSM_ERR_BUSY;
+        }
         msi_txn_deferred_t *node = malloc(sizeof(*node));
         if (!node) {
             pthread_mutex_unlock(&ctx->msi.txn_mu);
@@ -1029,6 +1038,7 @@ static int home_txn_acquire(dsm_ctx_t *ctx, uint32_t page,
             q->defer_head = node;
         }
         q->defer_tail = node;
+        q->defer_len++;
         pthread_mutex_unlock(&ctx->msi.txn_mu);
         return DSM_ERR_AGAIN;
     }
@@ -2417,13 +2427,20 @@ void msi_on_writeback(dsm_ctx_t *ctx, const dsm_msg_t *m)
             /* Traspaso de custodia: el contenido no cambia, así que se
              * persiste sin delta de paridad, y la secuencia del custodio
              * anterior se siembra para que las respuestas de este home
-             * superen el tseq_seen que los demás ya registraron. */
+             * superen el tseq_seen que los demás ya registraron. Un reintento
+             * con una secuencia anterior al contenido vigente se rechaza. */
             pthread_mutex_lock(&ctx->msi.dir_mu);
-            if (m->hdr.tseq != 0 && m->hdr.tseq > ctx->msi.dir[page].tseq) {
-                ctx->msi.dir[page].tseq = m->hdr.tseq;
+            if (m->hdr.tseq != 0 && ctx->msi.dir[page].tseq != 0 &&
+                m->hdr.tseq < ctx->msi.dir[page].tseq) {
+                status = DSM_ST_BAD_STATE;
+            } else {
+                if (m->hdr.tseq != 0 && m->hdr.tseq > ctx->msi.dir[page].tseq) {
+                    ctx->msi.dir[page].tseq = m->hdr.tseq;
+                }
             }
             pthread_mutex_unlock(&ctx->msi.dir_mu);
-            if (dsm_mem_backing_store(&ctx->mem, page, m->payload) != DSM_OK) {
+            if (status == DSM_ST_OK &&
+                dsm_mem_backing_store(&ctx->mem, page, m->payload) != DSM_OK) {
                 status = DSM_ST_NO_SPACE;
             }
         } else {
@@ -2524,6 +2541,11 @@ void msi_on_page_move(dsm_ctx_t *ctx, const dsm_msg_t *m)
         } else {
             dir_entry_t cur = dir_snapshot(ctx, page);
             if (cur.state == DSM_DIR_MODIFIED) {
+                status = DSM_ST_BAD_STATE;
+            } else if (m->hdr.tseq != 0 && cur.tseq != 0 &&
+                       m->hdr.tseq < cur.tseq) {
+                /* Un PAGE_MOVE reintentado con la instantánea anterior no debe
+                 * sobrescribir contenido que ya avanzó de secuencia. */
                 status = DSM_ST_BAD_STATE;
             } else if (dsm_mem_backing_store(&ctx->mem, page, m->payload) != DSM_OK) {
                 status = DSM_ST_NO_SPACE;

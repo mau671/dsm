@@ -42,6 +42,7 @@ typedef struct {
     msi_txn_waiter_t   *wait_tail;
     msi_txn_deferred_t *defer_head;
     msi_txn_deferred_t *defer_tail;
+    uint32_t            defer_len;
     uint64_t            seq_next;
 } msi_txn_queue_t;
 
