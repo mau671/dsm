@@ -80,10 +80,17 @@ typedef struct {
 
 #define DSM_SYNC_REMOTE_WAIT 128u
 
+typedef struct {
+    uint32_t barrier_id;
+    uint32_t last_gen;
+    uint8_t  used;
+} dsm_barrier_seen_t;
+
 typedef struct dsm_sync {
     pthread_mutex_t     mu;
     dsm_lock_dir_t      locks[DSM_LOCK_SLOTS];
     dsm_barrier_dir_t   barriers[DSM_BARRIER_SLOTS];
+    dsm_barrier_seen_t  barrier_seen[DSM_BARRIER_SLOTS];
     dsm_sync_pending_t  pending[DSM_SYNC_PENDING];
     dsm_sync_held_t     held[DSM_MAX_HELD];
     dsm_sync_remote_wait_t remote_wait[DSM_SYNC_REMOTE_WAIT];

@@ -6,11 +6,14 @@
 #include "ring.h"
 #include "wire.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -512,6 +515,167 @@ static int test_dist_verify_rejects_nonzero_status(void)
     return 0;
 }
 
+typedef struct {
+    void        *ptr;
+    dsm_status_t rc;
+} alloc_worker_res_t;
+
+static void *alloc_worker_main(void *arg)
+{
+    alloc_worker_res_t *res = (alloc_worker_res_t *)arg;
+    res->rc = dsm_alloc(PAGE_BYTES, &res->ptr);
+    return NULL;
+}
+
+static int open_loopback_listener(uint32_t *out_ip, uint16_t *out_port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port        = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) {
+        close(fd);
+        return -1;
+    }
+    *out_ip   = addr.sin_addr.s_addr;
+    *out_port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static int read_hdr_req_id(int fd, uint32_t *out_req_id)
+{
+    uint8_t raw[DSM_HDR_LEN];
+    size_t got = 0;
+    while (got < sizeof(raw)) {
+        ssize_t n = read(fd, raw + got, sizeof(raw) - got);
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    msg_header_t hdr;
+    if (dsm_wire_unpack(raw, &hdr) != DSM_OK || hdr.type != MSG_ALLOC_SYNC) {
+        return -1;
+    }
+    *out_req_id = hdr.req_id;
+    return 0;
+}
+
+static int test_alloc_sync_state_and_invalidation(void)
+{
+    dsm_ctx_t *ctx = ctx_create();
+    REQUIRE(ctx != NULL);
+
+    uint32_t ip1 = 0, ip2 = 0;
+    uint16_t port1 = 0, port2 = 0;
+    int lfd1 = open_loopback_listener(&ip1, &port1);
+    int lfd2 = open_loopback_listener(&ip2, &port2);
+    REQUIRE(lfd1 >= 0 && lfd2 >= 0);
+
+    pthread_rwlock_wrlock(&ctx->memb.rw);
+    ctx->memb.present[0] |= (uint8_t)((1u << 1u) | (1u << 2u));
+    ctx->memb.nodes[1].slot      = 1u;
+    ctx->memb.nodes[1].state     = DSM_NODE_ALIVE;
+    ctx->memb.nodes[1].mem_pages = 8u;
+    ctx->memb.nodes[1].ip        = ip1;
+    ctx->memb.nodes[1].port      = port1;
+    memset(ctx->memb.nodes[1].uuid, 0x11, 16);
+    ctx->memb.nodes[2].slot      = 2u;
+    ctx->memb.nodes[2].state     = DSM_NODE_ALIVE;
+    ctx->memb.nodes[2].mem_pages = 8u;
+    ctx->memb.nodes[2].ip        = ip2;
+    ctx->memb.nodes[2].port      = port2;
+    memset(ctx->memb.nodes[2].uuid, 0x22, 16);
+    pthread_rwlock_unlock(&ctx->memb.rw);
+
+    /* Dos hilos llaman dsm_alloc a la vez: solo uno debe emitir MSG_ALLOC_SYNC
+     * y ambos deben respetar las marcas de agua de ambos pares. */
+    alloc_worker_res_t r1 = { .ptr = NULL, .rc = DSM_ERR_BUSY };
+    alloc_worker_res_t r2 = { .ptr = NULL, .rc = DSM_ERR_BUSY };
+    pthread_t t1, t2;
+    REQUIRE(pthread_create(&t1, NULL, alloc_worker_main, &r1) == 0);
+    REQUIRE(pthread_create(&t2, NULL, alloc_worker_main, &r2) == 0);
+
+    int c1 = accept(lfd1, NULL, NULL);
+    int c2 = accept(lfd2, NULL, NULL);
+    REQUIRE(c1 >= 0 && c2 >= 0);
+
+    uint32_t req1 = 0, req2 = 0;
+    REQUIRE(read_hdr_req_id(c1, &req1) == 0);
+    REQUIRE(read_hdr_req_id(c2, &req2) == 0);
+    CHECK(req1 == req2);
+    CHECK(req1 != 0);
+
+    welcome_t w;
+    uint8_t payload[DSM_WELCOME_WIRE_MAX];
+    dsm_msg_t msg;
+    memset(&w, 0, sizeof(w));
+    w.alloc_count = 1u;
+    w.allocs[0].reserved   = DSM_ALLOC_REC_WATERMARK;
+    w.allocs[0].first_page = 3u;
+    w.allocs[0].slot       = 1u;
+    size_t plen = dsm_pack_welcome(&w, payload, sizeof(payload));
+    REQUIRE(plen > 0);
+
+    /* Respuesta de ronda vieja: descartada. */
+    memset(&msg, 0, sizeof(msg));
+    msg.hdr.type        = MSG_ALLOC_STATE;
+    msg.hdr.src_slot    = 1u;
+    msg.hdr.req_id      = req1 - 1u;
+    msg.hdr.payload_len = (uint32_t)plen;
+    msg.payload         = payload;
+    dsm_alloc_on_sync_state(ctx, &msg);
+    CHECK(ctx->alloc.map_synced == false);
+
+    /* Dos respuestas duplicadas del par 1 no deben cerrar la espera del par 2. */
+    msg.hdr.req_id = req1;
+    dsm_alloc_on_sync_state(ctx, &msg);
+    dsm_alloc_on_sync_state(ctx, &msg);
+    CHECK(ctx->alloc.map_synced == false);
+
+    /* Respuesta del par 2 con marca de agua mayor (5). */
+    w.allocs[0].first_page = 5u;
+    w.allocs[0].slot       = 2u;
+    plen = dsm_pack_welcome(&w, payload, sizeof(payload));
+    REQUIRE(plen > 0);
+    msg.hdr.src_slot    = 2u;
+    msg.hdr.payload_len = (uint32_t)plen;
+    dsm_alloc_on_sync_state(ctx, &msg);
+
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    CHECK(r1.rc == DSM_OK);
+    CHECK(r2.rc == DSM_OK);
+    CHECK(r1.ptr != NULL && r2.ptr != NULL && r1.ptr != r2.ptr);
+    CHECK((uintptr_t)r1.ptr >= (uintptr_t)(ctx->mem.view + 5u * PAGE_BYTES));
+    CHECK((uintptr_t)r2.ptr >= (uintptr_t)(ctx->mem.view + 5u * PAGE_BYTES));
+    CHECK(ctx->alloc.map_synced == true);
+
+    /* Importar una vista de otro coordinador invalida map_synced. */
+    alloc_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.reserved   = DSM_ALLOC_REC_WATERMARK;
+    rec.slot       = 1u;
+    rec.alloc_id   = 1u;
+    rec.first_page = 6u;
+    dsm_alloc_import(ctx, &rec, 1u);
+    CHECK(ctx->alloc.map_synced == false);
+
+    close(c1);
+    close(c2);
+    close(lfd1);
+    close(lfd2);
+    ctx_destroy(ctx);
+    return 0;
+}
+
 static int test_api_requires_init(void)
 {
     dsm_dist_result_t out;
@@ -537,6 +701,7 @@ int main(void)
     RUN_TEST(test_dist_verify_rejects_nonzero_status);
     RUN_TEST(test_pages_global_text);
     RUN_TEST(test_html_report);
+    RUN_TEST(test_alloc_sync_state_and_invalidation);
     RUN_TEST(test_api_requires_init);
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;

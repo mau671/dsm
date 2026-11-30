@@ -54,105 +54,77 @@ typedef struct {
 typedef struct {
     FILE       *fp;
     uint32_t    slot;
+    uint32_t    source_idx;
 } report_file_t;
 
 /* --- Instantanea de la membresia ---------------------------------------- */
 
-/* Nodos que aportan memoria y participan del anillo. Un cliente usa la vista
- * pero no custodia paginas: nunca aparece como nodo ni como propietario. */
-static uint32_t report_collect_nodes(dsm_ctx_t *ctx, report_node_t *out,
-                                     uint32_t cap)
+static void report_fill_node(report_node_t *dst, const node_info_t *src,
+                             uint32_t slot, uint64_t epoch, bool is_client)
 {
-    uint32_t n = 0;
+    dst->slot      = slot;
+    dst->ip        = src->ip;
+    dst->port      = src->port;
+    dst->mem_pages = src->mem_pages;
+    dst->epoch     = epoch;
+    dst->state     = src->state;
+    dst->is_client = is_client;
+}
+
+/* Recoge nodos, clientes y fuentes bajo un unico cerrojo de lectura para que
+ * los indices de files[], nodes[] y sources[] coincidan siempre. */
+static void report_collect_snapshot(dsm_ctx_t *ctx,
+                                    report_node_t *nodes, uint32_t *out_nnodes,
+                                    report_node_t *clients, uint32_t *out_nclients,
+                                    report_node_t *sources, uint32_t *out_nsources,
+                                    uint64_t *out_epoch, uint32_t cap)
+{
+    uint32_t nn = 0;
+    uint32_t nc = 0;
+    uint32_t ns = 0;
     dsm_membership_t *m = &ctx->memb;
 
     pthread_rwlock_rdlock(&m->rw);
-    for (uint32_t s = 0; s < MAX_NODES && n < cap; s++) {
+    uint64_t epoch = atomic_load(&m->epoch);
+    for (uint32_t s = 0; s < MAX_NODES; s++) {
         if (!membership_slot_present(ctx, s)) continue;
         if (m->nodes[s].state == DSM_NODE_DEAD) continue;
         if (m->nodes[s].is_client || m->nodes[s].mem_pages == 0) continue;
 
-        out[n].slot      = s;
-        out[n].ip        = m->nodes[s].ip;
-        out[n].port      = m->nodes[s].port;
-        out[n].mem_pages = m->nodes[s].mem_pages;
-        out[n].epoch     = m->epoch;
-        out[n].state     = m->nodes[s].state;
-        out[n].is_client = false;
-        n++;
+        report_node_t rec;
+        report_fill_node(&rec, &m->nodes[s], s, epoch, false);
+        if (nodes && nn < cap) nodes[nn] = rec;
+        if (sources && ns < cap) sources[ns++] = rec;
+        nn++;
     }
-    pthread_rwlock_unlock(&m->rw);
-    return n;
-}
-
-/* Clientes: miembros que usan la vista pero no aportan memoria. Se listan con
- * su rol y nunca cuentan como nodos ni como propietarios de páginas. */
-static uint32_t report_collect_clients(dsm_ctx_t *ctx, report_node_t *out,
-                                       uint32_t cap)
-{
-    uint32_t n = 0;
-    dsm_membership_t *m = &ctx->memb;
-
-    pthread_rwlock_rdlock(&m->rw);
-    for (uint32_t s = 0; s < MAX_NODES && n < cap; s++) {
+    for (uint32_t s = 0; s < MAX_NODES; s++) {
         if (!membership_slot_present(ctx, s)) continue;
         if (m->nodes[s].state == DSM_NODE_DEAD) continue;
         if (!m->nodes[s].is_client && m->nodes[s].mem_pages != 0) continue;
 
-        out[n].slot      = s;
-        out[n].ip        = m->nodes[s].ip;
-        out[n].port      = m->nodes[s].port;
-        out[n].mem_pages = m->nodes[s].mem_pages;
-        out[n].epoch     = m->epoch;
-        out[n].state     = m->nodes[s].state;
-        out[n].is_client = true;
-        n++;
+        report_node_t rec;
+        report_fill_node(&rec, &m->nodes[s], s, epoch, true);
+        if (clients && nc < cap) clients[nc] = rec;
+        if (sources && ns < cap) sources[ns++] = rec;
+        nc++;
     }
     pthread_rwlock_unlock(&m->rw);
-    return n;
+
+    if (out_nnodes)   *out_nnodes   = (nn < cap) ? nn : cap;
+    if (out_nclients) *out_nclients = (nc < cap) ? nc : cap;
+    if (out_nsources) *out_nsources = ns;
+    if (out_epoch)    *out_epoch    = epoch;
 }
 
 /* Fuentes de la tabla global de paginas: todos los miembros vivos con ranura,
- * incluidos los clientes. Cada miembro conserva en su tabla local el PID y el
- * orden de las paginas que tiene en S o M, asi que consultar tambien a los
- * clientes basta para que la tabla global y el HTML muestren los metadatos
- * reales. Esta opcion evita propagar pid/order en PAGE_REQUEST y PAGE_MOVE y
- * mantenerlos sincronizados en el custodio: el dueno de la copia sigue siendo
- * la unica fuente autoritativa. Los nodos van primero y en el mismo orden que
- * report_collect_nodes, de modo que el indice de las primeras nnodes entradas
- * sigue correspondiendo al archivo nodo-<slot>.html. */
+ * incluidos los clientes. Los nodos van primero y en el mismo orden que
+ * nodes[]. */
 static uint32_t report_collect_sources(dsm_ctx_t *ctx, report_node_t *out,
                                        uint32_t cap)
 {
-    uint32_t n = report_collect_nodes(ctx, out, cap);
-    if (n < cap) {
-        n += report_collect_clients(ctx, out + n, cap - n);
-    }
-    return n;
-}
-
-static void report_count_roles(dsm_ctx_t *ctx, uint32_t *nodes,
-                               uint32_t *clients, uint64_t *epoch)
-{
-    uint32_t nn = 0;
-    uint32_t nc = 0;
-
-    pthread_rwlock_rdlock(&ctx->memb.rw);
-    for (uint32_t s = 0; s < MAX_NODES; s++) {
-        if (!membership_slot_present(ctx, s)) continue;
-        if (ctx->memb.nodes[s].state == DSM_NODE_DEAD) continue;
-        if (ctx->memb.nodes[s].is_client ||
-            ctx->memb.nodes[s].mem_pages == 0) {
-            nc++;
-        } else {
-            nn++;
-        }
-    }
-    if (epoch) *epoch = atomic_load(&ctx->memb.epoch);
-    pthread_rwlock_unlock(&ctx->memb.rw);
-
-    if (nodes) *nodes = nn;
-    if (clients) *clients = nc;
+    uint32_t ns = 0;
+    report_collect_snapshot(ctx, NULL, NULL, NULL, NULL, out, &ns, NULL, cap);
+    return ns;
 }
 
 /* --- Consulta de la tabla de paginas de un nodo ------------------------- */
@@ -776,15 +748,14 @@ dsm_status_t dsm_html_report(const char *out_dir)
     if (rc != DSM_OK) return (dsm_status_t)rc;
 
     report_node_t nodes[MAX_NODES];
-    uint32_t nnodes = report_collect_nodes(ctx, nodes, MAX_NODES);
+    uint32_t nnodes = 0;
     report_node_t clients[MAX_NODES];
-    uint32_t nclients = report_collect_clients(ctx, clients, MAX_NODES);
-
-    /* La tabla global consulta tambien a los clientes para mostrar el PID y
-     * el orden reales. La lista de nodos y los archivos por nodo se mantienen
-     * separados: los clientes no aportan memoria ni custodian paginas. */
+    uint32_t nclients = 0;
     report_node_t sources[MAX_NODES];
-    uint32_t nsources = report_collect_sources(ctx, sources, MAX_NODES);
+    uint32_t nsources = 0;
+    uint64_t epoch = 0;
+    report_collect_snapshot(ctx, nodes, &nnodes, clients, &nclients,
+                            sources, &nsources, &epoch, MAX_NODES);
 
     report_file_t files[MAX_NODES + 1];
     memset(files, 0, sizeof(files));
@@ -798,10 +769,8 @@ dsm_status_t dsm_html_report(const char *out_dir)
     if (!global) return DSM_ERR_NO_SPACE;
     report_html_head(global, "Tabla global de páginas DSM");
 
-    uint32_t nodos = 0;
-    uint32_t clientes = 0;
-    uint64_t epoch = 0;
-    report_count_roles(ctx, &nodos, &clientes, &epoch);
+    uint32_t nodos = nnodes;
+    uint32_t clientes = nclients;
 
     dsm_stats_t st;
     memset(&st, 0, sizeof(st));
@@ -869,8 +838,9 @@ dsm_status_t dsm_html_report(const char *out_dir)
             result = DSM_ERR_NO_SPACE;
             goto cleanup;
         }
-        files[nfiles].fp    = fp;
-        files[nfiles].slot  = nodes[k].slot;
+        files[nfiles].fp         = fp;
+        files[nfiles].slot       = nodes[k].slot;
+        files[nfiles].source_idx = k;
         nfiles++;
 
         char title[96];
@@ -1045,13 +1015,15 @@ dsm_status_t dsm_html_report(const char *out_dir)
                             order, cps, report_stripe(ctx, page));
                 }
 
-                for (uint32_t k = 0; k < nfiles; k++) {
-                    size_t idx = (size_t)k * n + i;
+                for (uint32_t f = 0; f < nfiles; f++) {
+                    uint32_t sk = files[f].source_idx;
+                    if (sk >= nsources) continue;
+                    size_t idx = (size_t)sk * n + i;
                     uint8_t s = states[idx];
                     if (s == DSM_PAGE_I) continue;
                     uint32_t row_pid   = pids[idx] ? pids[idx] : pid;
                     uint32_t row_order = pids[idx] ? orders[idx] : order;
-                    fprintf(files[k].fp,
+                    fprintf(files[f].fp,
                             "<tr><td>%u</td><td>%s</td><td>%u</td>"
                             "<td>%s</td><td>%u</td><td>%s</td><td>%u</td></tr>\n",
                             page, report_state_name(s),

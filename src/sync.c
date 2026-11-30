@@ -125,6 +125,40 @@ static void sync_mark_dead(dsm_ctx_t *ctx, uint32_t slot)
     pthread_rwlock_unlock(&ctx->memb.rw);
 }
 
+static uint32_t sync_barrier_seen_get_locked(const dsm_ctx_t *ctx, uint32_t id)
+{
+    uint32_t h = (id * UINT32_C(2654435761)) % DSM_BARRIER_SLOTS;
+    for (uint32_t i = 0; i < DSM_BARRIER_SLOTS; i++) {
+        const dsm_barrier_seen_t *s =
+            &ctx->sync.barrier_seen[(h + i) % DSM_BARRIER_SLOTS];
+        if (s->used && s->barrier_id == id) return s->last_gen;
+        if (!s->used) break;
+    }
+    return 0;
+}
+
+static void sync_barrier_seen_set_locked(dsm_ctx_t *ctx, uint32_t id,
+                                         uint32_t gen)
+{
+    uint32_t h = (id * UINT32_C(2654435761)) % DSM_BARRIER_SLOTS;
+    dsm_barrier_seen_t *free_slot = NULL;
+    for (uint32_t i = 0; i < DSM_BARRIER_SLOTS; i++) {
+        dsm_barrier_seen_t *s =
+            &ctx->sync.barrier_seen[(h + i) % DSM_BARRIER_SLOTS];
+        if (s->used && s->barrier_id == id) {
+            if (gen > s->last_gen) s->last_gen = gen;
+            return;
+        }
+        if (!s->used && !free_slot) {
+            free_slot = s;
+        }
+    }
+    dsm_barrier_seen_t *dst = free_slot ? free_slot : &ctx->sync.barrier_seen[h];
+    dst->used       = 1;
+    dst->barrier_id = id;
+    dst->last_gen   = gen;
+}
+
 /*
  * Registra una espera local en la tabla del modulo. La tabla es fija y las
  * entradas se reutilizan; el semaforo se inicializa una sola vez en sync_init.
@@ -148,7 +182,12 @@ static dsm_sync_pending_t *sync_pending_add(dsm_ctx_t *ctx, uint8_t kind,
             c->kind   = kind;
             c->key    = key;
             c->req_id = sync_new_req(ctx);
-            c->gen    = 0;
+            /* Cada barrera conserva la última generación completada para que
+             * un BARRIER_GO retransmitido de la ronda anterior no despierte la
+             * ronda siguiente. */
+            c->gen    = (kind == DSM_SYNC_WAIT_BARRIER)
+                            ? (sync_barrier_seen_get_locked(ctx, key) + 1u)
+                            : 0u;
             c->done   = 0;
             c->result = DSM_ERR_TIMEOUT;
             c->active = 1;
@@ -221,25 +260,31 @@ static bool sync_pending_wake_req(dsm_ctx_t *ctx, uint32_t req_id, int result)
 
 /* Una concesión en el propio nodo puede corresponder a una petición local
  * (espera de este módulo) o a una remota migrada cuyo nuevo custodio somos
- * nosotros. En el segundo caso la espera vive en la tabla de red. */
-static void sync_wake_waiter(dsm_ctx_t *ctx, uint32_t req_id)
+ * nosotros. En el segundo caso la espera vive en la tabla de red. Devuelve
+ * true si encontró y despertó al esperador vigente. */
+static bool sync_wake_waiter(dsm_ctx_t *ctx, uint32_t req_id)
 {
-    if (sync_pending_wake_req(ctx, req_id, DSM_OK)) return;
+    if (sync_pending_wake_req(ctx, req_id, DSM_OK)) return true;
 
     pthread_mutex_lock(&ctx->net.pending_mu);
     for (uint32_t b = 0; b < 1024; b++) {
         for (pending_req_t *q = ctx->net.pending[b]; q; q = q->next) {
             if (q->req_id == req_id) {
-                q->status      = DSM_ST_OK;
-                q->result      = DSM_OK;
-                q->completed   = 1;
-                if (sem_post(&q->sem) != 0) q->result = DSM_ERR_NET;
+                if (!q->completed) {
+                    q->status    = DSM_ST_OK;
+                    q->result    = DSM_OK;
+                    q->completed = 1;
+                    if (sem_post(&q->sem) != 0) q->result = DSM_ERR_NET;
+                    pthread_mutex_unlock(&ctx->net.pending_mu);
+                    return true;
+                }
                 pthread_mutex_unlock(&ctx->net.pending_mu);
-                return;
+                return false;
             }
         }
     }
     pthread_mutex_unlock(&ctx->net.pending_mu);
+    return false;
 }
 
 /*
@@ -251,6 +296,9 @@ static void sync_pending_wake_barrier(dsm_ctx_t *ctx, uint32_t key,
                                       uint32_t generation)
 {
     pthread_mutex_lock(&ctx->sync.mu);
+    if (generation > 1u) {
+        sync_barrier_seen_set_locked(ctx, key, generation - 1u);
+    }
     for (int i = 0; i < DSM_SYNC_PENDING; i++) {
         dsm_sync_pending_t *c = &ctx->sync.pending[i];
         if (c->active && c->kind == DSM_SYNC_WAIT_BARRIER && c->key == key &&
@@ -458,11 +506,12 @@ void sync_send_lock_ack(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
 }
 
 static int sync_send_barrier_arrive(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
-                                    uint32_t n, uint32_t req_id)
+                                    uint32_t n, uint32_t req_id,
+                                    uint32_t min_gen)
 {
     uint8_t payload[8];
     uint32_t n_net  = htonl(n);
-    uint32_t gen_net = htonl(0);
+    uint32_t gen_net = htonl(min_gen);
     memcpy(payload, &n_net, 4);
     memcpy(payload + 4, &gen_net, 4);
 
@@ -508,13 +557,19 @@ static int sync_send_barrier_go(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
 }
 
 /* Entrega una concesion o un aviso de barrera y reenvia como maximo
- * REQUEST_RETRIES veces si el destinatario no confirma antes del plazo. El
- * plazo total sigue siendo LOCK_TIMEOUT_MS. */
-static int sync_deliver_grant(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
-                              uint32_t req_id)
+ * REQUEST_RETRIES veces dentro del presupuesto total LOCK_TIMEOUT_MS,
+ * repartiendo el plazo restante entre los intentos para que cada reintento
+ * aguarde su acuse. */
+static int sync_deliver_with_ack(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
+                                 uint32_t req_id, uint32_t generation,
+                                 bool is_barrier)
 {
     dsm_sync_pending_t *ack = sync_ack_begin(ctx, req_id);
-    if (!ack) return sync_send_lock_grant(ctx, dst, id, req_id);
+    if (!ack) {
+        return is_barrier
+                   ? sync_send_barrier_go(ctx, dst, id, generation, req_id, 0)
+                   : sync_send_lock_grant(ctx, dst, id, req_id);
+    }
 
     uint32_t limit = sync_timeout_ms(ctx);
     uint32_t retries = ctx->cfg.request_retries ? ctx->cfg.request_retries : 1u;
@@ -523,51 +578,44 @@ static int sync_deliver_grant(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
     uint64_t start = mono_ms();
     int rc = DSM_ERR_TIMEOUT;
     for (uint32_t attempt = 0; attempt < retries; attempt++) {
-        if (sync_send_lock_grant(ctx, dst, id, req_id) != DSM_OK) {
-            rc = DSM_ERR_NET;
-            break;
-        }
         uint64_t elapsed = mono_ms() - start;
         if (elapsed >= limit) {
             rc = DSM_ERR_TIMEOUT;
             break;
         }
-        rc = sync_pending_wait(ctx, ack, (uint32_t)(limit - elapsed));
+        int send_rc = is_barrier
+                          ? sync_send_barrier_go(ctx, dst, id, generation, req_id, 0)
+                          : sync_send_lock_grant(ctx, dst, id, req_id);
+        if (send_rc != DSM_OK) {
+            rc = DSM_ERR_NET;
+            break;
+        }
+        elapsed = mono_ms() - start;
+        if (elapsed >= limit) {
+            rc = DSM_ERR_TIMEOUT;
+            break;
+        }
+        uint32_t remain = (uint32_t)(limit - elapsed);
+        uint32_t rem_attempts = retries - attempt;
+        uint32_t wait_ms = remain / rem_attempts;
+        if (wait_ms == 0) wait_ms = remain;
+        rc = sync_pending_wait(ctx, ack, wait_ms);
         if (rc == DSM_OK) break;
     }
     sync_pending_release(ctx, ack);
     return rc;
 }
 
+static int sync_deliver_grant(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
+                              uint32_t req_id)
+{
+    return sync_deliver_with_ack(ctx, dst, id, req_id, 0, false);
+}
+
 static int sync_deliver_barrier_go(dsm_ctx_t *ctx, uint32_t dst, uint32_t id,
                                    uint32_t generation, uint32_t req_id)
 {
-    dsm_sync_pending_t *ack = sync_ack_begin(ctx, req_id);
-    if (!ack) {
-        return sync_send_barrier_go(ctx, dst, id, generation, req_id, 0);
-    }
-
-    uint32_t limit = sync_timeout_ms(ctx);
-    uint32_t retries = ctx->cfg.request_retries ? ctx->cfg.request_retries : 1u;
-    if (retries > DSM_MAX_REQUEST_RETRIES) retries = DSM_MAX_REQUEST_RETRIES;
-
-    uint64_t start = mono_ms();
-    int rc = DSM_ERR_TIMEOUT;
-    for (uint32_t attempt = 0; attempt < retries; attempt++) {
-        if (sync_send_barrier_go(ctx, dst, id, generation, req_id, 0) != DSM_OK) {
-            rc = DSM_ERR_NET;
-            break;
-        }
-        uint64_t elapsed = mono_ms() - start;
-        if (elapsed >= limit) {
-            rc = DSM_ERR_TIMEOUT;
-            break;
-        }
-        rc = sync_pending_wait(ctx, ack, (uint32_t)(limit - elapsed));
-        if (rc == DSM_OK) break;
-    }
-    sync_pending_release(ctx, ack);
-    return rc;
+    return sync_deliver_with_ack(ctx, dst, id, req_id, generation, true);
 }
 
 /* --- Peticiones de cerrojo en la tabla de red --- */
@@ -745,8 +793,18 @@ static void sync_lock_handoff(dsm_ctx_t *ctx, dsm_lock_dir_t *e)
         pthread_mutex_unlock(&ctx->sync.mu);
 
         if (dst == ctx->memb.self_slot) {
-            sync_wake_waiter(ctx, req);
-            return;
+            if (sync_wake_waiter(ctx, req)) {
+                return;
+            }
+            /* El esperador local ya venció antes de recibir el turno: se
+             * revoca la propiedad local y se avanza al siguiente de la cola. */
+            pthread_mutex_lock(&ctx->sync.mu);
+            if (e->owner_slot == dst && e->owner_req == req) {
+                e->owner_slot = DSM_SLOT_NONE;
+                e->owner_req  = 0;
+            }
+            pthread_mutex_unlock(&ctx->sync.mu);
+            continue;
         }
 
         if (sync_deliver_grant(ctx, dst, id, req) == DSM_OK) {
@@ -837,6 +895,19 @@ static void sync_lock_local_withdraw(dsm_ctx_t *ctx, uint32_t id, uint32_t req)
     }
 }
 
+/* Libera o retira una petición abandonada consultando el custodio vigente en
+ * el anillo: si migró a este nodo durante la espera, se retira en local. */
+static void sync_release_abandoned(dsm_ctx_t *ctx, uint32_t lock_id,
+                                   uint32_t req_id)
+{
+    uint32_t cur_home = ring_home_of(ctx, lock_id);
+    if (cur_home == ctx->memb.self_slot) {
+        sync_lock_local_withdraw(ctx, lock_id, req_id);
+    } else if (cur_home < MAX_NODES) {
+        (void)sync_send_lock_rel(ctx, cur_home, lock_id, req_id);
+    }
+}
+
 /* --- API de cerrojos --- */
 
 int sync_lock(dsm_ctx_t *ctx, uint32_t lock_id)
@@ -917,44 +988,81 @@ int sync_lock(dsm_ctx_t *ctx, uint32_t lock_id)
     } while (wait_rc != 0 && errno == EINTR);
 
     if (wait_rc != 0) {
-        int late_completed;
-        /* Se retira de la tabla y luego se mira el semaforo: una concesion
-         * posterior llega al socket y se descarta, mientras que una que ya
-         * dejo su post se sigue viendo como permiso pendiente. */
+        bool late_completed = false;
+        int p_rc = DSM_ERR_TIMEOUT;
+        uint16_t p_status = DSM_ST_OK;
+
+        /* La entrada sigue visible en la tabla de red hasta confirmar su
+         * estado: si ya completó, se registra en held[] antes de retirarla para
+         * que ningún LOCK_GRANT duplicado la vea ausente en ambos sitios. */
+        pthread_mutex_lock(&ctx->net.pending_mu);
+        if (pending.completed) {
+            late_completed = true;
+            p_rc     = pending.result;
+            p_status = pending.status;
+        } else {
+            uint32_t bucket = pending.req_id % 1024u;
+            pending_req_t **link = &ctx->net.pending[bucket];
+            while (*link) {
+                if (*link == &pending) {
+                    *link = pending.next;
+                    atomic_fetch_sub_explicit(&ctx->ctr.pending_count, 1,
+                                              memory_order_relaxed);
+                    break;
+                }
+                link = &(*link)->next;
+            }
+        }
+        pthread_mutex_unlock(&ctx->net.pending_mu);
+
+        if (late_completed) {
+            if (p_rc == DSM_OK && p_status == DSM_ST_OK) {
+                rc = sync_held_add(ctx, lock_id, req_id);
+                sync_remote_wait_del(ctx, req_id);
+                sync_net_pending_del(ctx, &pending);
+                sem_destroy(&pending.sem);
+                if (rc != DSM_OK) {
+                    sync_release_abandoned(ctx, lock_id, req_id);
+                }
+                return rc;
+            }
+            sync_remote_wait_del(ctx, req_id);
+            sync_net_pending_del(ctx, &pending);
+            sem_destroy(&pending.sem);
+            if (p_rc != DSM_OK) return p_rc;
+            return (p_status == DSM_ST_BUSY) ? DSM_ERR_BUSY : DSM_ERR_NO_SPACE;
+        }
+
+        sync_remote_wait_del(ctx, req_id);
+        sem_destroy(&pending.sem);
+        sync_release_abandoned(ctx, lock_id, req_id);
+        return DSM_ERR_TIMEOUT;
+    }
+
+    pthread_mutex_lock(&ctx->net.pending_mu);
+    rc = pending.result;
+    uint16_t status = pending.status;
+    pthread_mutex_unlock(&ctx->net.pending_mu);
+
+    if (rc == DSM_OK && status == DSM_ST_OK) {
+        /* Registrar en held[] antes de retirar de net.pending evita la ventana
+         * en la que un GRANT retransmitido iría a sync_on_lock_grant y vería
+         * !held. */
+        rc = sync_held_add(ctx, lock_id, req_id);
         sync_remote_wait_del(ctx, req_id);
         sync_net_pending_del(ctx, &pending);
-        late_completed = (sem_trywait(&pending.sem) == 0);
         sem_destroy(&pending.sem);
-        if (late_completed) {
-            rc = sync_held_add(ctx, lock_id, req_id);
-            if (rc != DSM_OK) {
-                (void)sync_send_lock_rel(ctx, home, lock_id, req_id);
-            }
-            return rc;
+        if (rc != DSM_OK) {
+            sync_release_abandoned(ctx, lock_id, req_id);
         }
-        /* El custodio puede habernos concedido tras el plazo: el aviso le
-         * permite liberar la concesion vencida o retirar la peticion. */
-        (void)sync_send_lock_rel(ctx, home, lock_id, req_id);
-        return DSM_ERR_TIMEOUT;
+        return rc;
     }
 
     sync_remote_wait_del(ctx, req_id);
     sync_net_pending_del(ctx, &pending);
-    rc = pending.result;
-    uint16_t status = pending.status;
     sem_destroy(&pending.sem);
-
     if (rc != DSM_OK) return rc;
-    if (status != DSM_ST_OK) {
-        return (status == DSM_ST_BUSY) ? DSM_ERR_BUSY : DSM_ERR_NO_SPACE;
-    }
-    rc = sync_held_add(ctx, lock_id, req_id);
-    if (rc != DSM_OK) {
-        /* Sin entrada local no hay forma de liberar el cerrojo despues: se
-         * devuelve al custodio y se informa el fallo a continuacion. */
-        (void)sync_send_lock_rel(ctx, home, lock_id, req_id);
-    }
-    return rc;
+    return (status == DSM_ST_BUSY) ? DSM_ERR_BUSY : DSM_ERR_NO_SPACE;
 }
 
 int sync_unlock(dsm_ctx_t *ctx, uint32_t lock_id)
@@ -1002,7 +1110,7 @@ static dsm_barrier_dir_t *sync_barrier_slot(dsm_ctx_t *ctx, uint32_t id)
 
 /* Anota un arribo en el custodio y difunde MSG_BARRIER_GO al completarse. */
 static int sync_barrier_arrive(dsm_ctx_t *ctx, uint32_t id, uint32_t n,
-                               uint32_t src)
+                               uint32_t src, uint32_t min_gen)
 {
     if (src >= MAX_NODES || n == 0) return DSM_ERR_INVALID;
 
@@ -1027,6 +1135,9 @@ static int sync_barrier_arrive(dsm_ctx_t *ctx, uint32_t id, uint32_t n,
     if (b->threshold == 0) {
         b->threshold = n;
         memset(b->arrived_map, 0, sizeof(b->arrived_map));
+    }
+    if (min_gen >= b->generation) {
+        b->generation = min_gen + 1u;
     }
 
     uint32_t byte = src / 8u;
@@ -1080,10 +1191,12 @@ int sync_barrier(dsm_ctx_t *ctx, uint32_t barrier_id, uint32_t n)
                                              barrier_id);
     if (!p) return DSM_ERR_NO_SPACE;
 
+    uint32_t min_gen = (p->gen > 0u) ? (p->gen - 1u) : 0u;
     if (home == self) {
-        rc = sync_barrier_arrive(ctx, barrier_id, n, self);
+        rc = sync_barrier_arrive(ctx, barrier_id, n, self, min_gen);
     } else {
-        rc = sync_send_barrier_arrive(ctx, home, barrier_id, n, p->req_id);
+        rc = sync_send_barrier_arrive(ctx, home, barrier_id, n, p->req_id,
+                                      min_gen);
     }
 
     if (rc != DSM_OK) {
@@ -1112,6 +1225,13 @@ void sync_on_lock_req(dsm_ctx_t *ctx, const dsm_msg_t *m)
     if (!e) {
         pthread_mutex_unlock(&ctx->sync.mu);
         (void)net_send_nack(ctx, src, req, DSM_ST_NO_SPACE);
+        return;
+    }
+    /* Si la migración ya registró (src, req) desde LOCK_STATE, un LOCK_REQ
+     * retrasado del mismo par no debe duplicar la entrada en la cola. */
+    if ((e->owner_slot == src && e->owner_req == req) ||
+        sync_lock_queue_has(e, src, req)) {
+        pthread_mutex_unlock(&ctx->sync.mu);
         return;
     }
     if (e->owner_slot == DSM_SLOT_NONE && e->count == 0 &&
@@ -1200,11 +1320,14 @@ void sync_on_barrier_arrive(dsm_ctx_t *ctx, const dsm_msg_t *m)
 {
     if (!m->payload || m->hdr.payload_len < 8) return;
 
-    uint32_t n_net;
+    uint32_t n_net, gen_net;
     memcpy(&n_net, m->payload, 4);
+    memcpy(&gen_net, (const uint8_t *)m->payload + 4, 4);
     uint32_t n = ntohl(n_net);
+    uint32_t min_gen = ntohl(gen_net);
 
-    int rc = sync_barrier_arrive(ctx, m->hdr.page_id, n, m->hdr.src_slot);
+    int rc = sync_barrier_arrive(ctx, m->hdr.page_id, n, m->hdr.src_slot,
+                                 min_gen);
     if (rc != DSM_OK && m->hdr.src_slot < MAX_NODES) {
         uint16_t status = (rc == DSM_ERR_INVALID) ? DSM_ST_INVALID
                                                   : DSM_ST_BAD_STATE;
@@ -1344,8 +1467,10 @@ static void sync_apply_state(dsm_ctx_t *ctx, uint32_t reporter, uint64_t epoch,
                      (e->owner_req == 0 || e->owner_req == recs[i].req_id))) {
                     e->owner_slot = reporter;
                     e->owner_req  = recs[i].req_id;
+                    sync_lock_queue_remove(e, reporter, recs[i].req_id);
                 }
-            } else if (e->owner_slot != reporter &&
+            } else if (!(e->owner_slot == reporter &&
+                         e->owner_req == recs[i].req_id) &&
                        !sync_lock_queue_has(e, reporter, recs[i].req_id)) {
                 (void)sync_lock_queue_push(e, reporter, recs[i].req_id);
             }
@@ -1507,6 +1632,7 @@ void sync_on_lock_migrate(dsm_ctx_t *ctx, const dsm_msg_t *m)
     ctx->sync.migrate_active = 1;
     ctx->sync.migrate_tick_queued = 0;
     ctx->sync.migrate_nreport = 0;
+    ctx->sync.migrate_nexpect = MAX_NODES;
     ctx->sync.migrate_deadline_ms = mono_ms() + SYNC_MIGRATE_COLLECT_MS;
     memset(ctx->sync.migrate_reported, 0, sizeof(ctx->sync.migrate_reported));
     pthread_mutex_unlock(&ctx->sync.mu);
@@ -1523,13 +1649,24 @@ void sync_on_lock_migrate(dsm_ctx_t *ctx, const dsm_msg_t *m)
     uint32_t self = ctx->memb.self_slot;
     pthread_mutex_lock(&ctx->sync.mu);
     ctx->sync.migrate_nexpect = nexpect;
-    if (self < MAX_NODES) {
-        ctx->sync.migrate_reported[self / 8u] |= (uint8_t)(1u << (self % 8u));
-        ctx->sync.migrate_nreport = 1;
-    }
     pthread_mutex_unlock(&ctx->sync.mu);
 
     sync_collect_state(ctx, mig.epoch, mig.dead_slot);
+
+    /* El nodo local se marca como reportado después de aplicar su propio estado
+     * para impedir que otro worker cierre la migración antes de tiempo. */
+    pthread_mutex_lock(&ctx->sync.mu);
+    if (self < MAX_NODES && ctx->sync.migrate_active &&
+        ctx->sync.migrate_epoch == mig.epoch) {
+        uint32_t byte = self / 8u;
+        uint8_t  bit  = (uint8_t)(1u << (self % 8u));
+        if ((ctx->sync.migrate_reported[byte] & bit) == 0) {
+            ctx->sync.migrate_reported[byte] |= bit;
+            ctx->sync.migrate_nreport++;
+        }
+    }
+    pthread_mutex_unlock(&ctx->sync.mu);
+
     sync_migrate_finalize(ctx);
 }
 
@@ -1572,16 +1709,19 @@ void sync_on_lock_state(dsm_ctx_t *ctx, const dsm_msg_t *m)
         sync_on_lock_migrate(ctx, &trigger);
     }
 
+    sync_apply_state(ctx, st.slot, st.epoch, st.dead_slot, recs, st.count);
+
     pthread_mutex_lock(&ctx->sync.mu);
-    uint32_t byte = st.slot / 8u;
-    uint8_t bit = (uint8_t)(1u << (st.slot % 8u));
-    if ((ctx->sync.migrate_reported[byte] & bit) == 0) {
-        ctx->sync.migrate_reported[byte] |= bit;
-        ctx->sync.migrate_nreport++;
+    if (ctx->sync.migrate_active && st.epoch == ctx->sync.migrate_epoch) {
+        uint32_t byte = st.slot / 8u;
+        uint8_t bit = (uint8_t)(1u << (st.slot % 8u));
+        if ((ctx->sync.migrate_reported[byte] & bit) == 0) {
+            ctx->sync.migrate_reported[byte] |= bit;
+            ctx->sync.migrate_nreport++;
+        }
     }
     pthread_mutex_unlock(&ctx->sync.mu);
 
-    sync_apply_state(ctx, st.slot, st.epoch, st.dead_slot, recs, st.count);
     sync_migrate_finalize(ctx);
 }
 

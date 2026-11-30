@@ -674,6 +674,9 @@ dsm_status_t dsm_dist_collect(uint32_t job_id, dsm_dist_result_t *out,
                 pthread_mutex_unlock(&d->mu);
                 return DSM_ERR_INVALID;
             }
+            if (job->received != job->collected) {
+                break;
+            }
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&d->mu);
                 return DSM_ERR_TIMEOUT;
@@ -725,6 +728,9 @@ dsm_status_t dsm_dist_verify(uint32_t job_id, uint64_t expected_crc32,
             if (!job) {
                 pthread_mutex_unlock(&d->mu);
                 return DSM_ERR_INVALID;
+            }
+            if (job->done) {
+                break;
             }
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&d->mu);

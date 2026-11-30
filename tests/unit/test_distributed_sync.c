@@ -1163,6 +1163,248 @@ static int test_unlock_requires_owner(void)
     return 0;
 }
 
+typedef struct {
+    uint32_t     barrier_id;
+    uint32_t     n;
+    atomic_bool  done;
+    int          rc;
+} barrier_waiter_t;
+
+static void *barrier_waiter_main(void *arg)
+{
+    barrier_waiter_t *bw = (barrier_waiter_t *)arg;
+    bw->rc = (int)dsm_barrier(bw->barrier_id, bw->n);
+    atomic_store(&bw->done, true);
+    return NULL;
+}
+
+/* Un BARRIER_GO retransmitido de la ronda anterior no debe despertar la ronda
+ * siguiente de la misma barrera. */
+static int test_barrier_stale_go_ignored(void)
+{
+    char conf[64] = "";
+    uint32_t cursor = TEST_PORT_BLOCK_MAX + 1;
+
+    setenv("DSM_TAG", "sync_bgen", 1);
+    if (!start_solo(conf, sizeof(conf), &cursor)) {
+        printf("   el nodo unico no pudo arrancar en el bloque de puertos\n");
+        return -1;
+    }
+
+    dsm_ctx_t *ctx = dsm_ctx_get();
+    REQUIRE(ctx != NULL);
+
+    /* Socket local efímero que acepta los BARRIER_ARRIVE/BARRIER_GO destinados
+     * al custodio remoto ficticio en la ranura 1. */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(lfd >= 0);
+    struct sockaddr_in laddr;
+    memset(&laddr, 0, sizeof(laddr));
+    laddr.sin_family      = AF_INET;
+    laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    laddr.sin_port        = 0;
+    REQUIRE(bind(lfd, (struct sockaddr *)&laddr, sizeof(laddr)) == 0);
+    REQUIRE(listen(lfd, 8) == 0);
+    socklen_t alen = sizeof(laddr);
+    REQUIRE(getsockname(lfd, (struct sockaddr *)&laddr, &alen) == 0);
+
+    pthread_rwlock_wrlock(&ctx->memb.rw);
+    ctx->memb.present[1 / 8u] |= (uint8_t)(1u << (1u % 8u));
+    ctx->memb.nodes[1].slot      = 1u;
+    ctx->memb.nodes[1].state     = DSM_NODE_ALIVE;
+    ctx->memb.nodes[1].mem_pages = 1024u;
+    ctx->memb.nodes[1].ip        = laddr.sin_addr.s_addr;
+    ctx->memb.nodes[1].port      = ntohs(laddr.sin_port);
+    memset(ctx->memb.nodes[1].uuid, 0x22, 16);
+    pthread_rwlock_unlock(&ctx->memb.rw);
+    (void)ring_build(&ctx->ring, &ctx->memb);
+
+    uint32_t remote_bid = 0;
+    for (uint32_t id = 1; id < 100000u; id++) {
+        if (ring_home_of(ctx, id ^ UINT32_C(0x9E3779B9)) == 1u) {
+            remote_bid = id;
+            break;
+        }
+    }
+    REQUIRE(remote_bid != 0);
+
+    uint32_t g1_net = htonl(1u);
+    dsm_msg_t go1;
+    memset(&go1, 0, sizeof(go1));
+    go1.hdr.magic         = DSM_MAGIC;
+    go1.hdr.cluster_id    = ctx->cfg.cluster_id;
+    go1.hdr.proto_version = DSM_PROTO_VERSION;
+    go1.hdr.type          = MSG_BARRIER_GO;
+    go1.hdr.src_slot      = 1u;
+    go1.hdr.dst_slot      = 0u;
+    go1.hdr.page_id       = remote_bid;
+    go1.hdr.payload_len   = 4u;
+    go1.payload           = &g1_net;
+
+    /* Ronda 1: el hilo entra en dsm_barrier y recibe BARRIER_GO(gen=1). */
+    barrier_waiter_t bw1 = {
+        .barrier_id = remote_bid,
+        .n          = 2u,
+        .done       = false,
+        .rc         = DSM_ERR_TIMEOUT
+    };
+    pthread_t th1;
+    REQUIRE(pthread_create(&th1, NULL, barrier_waiter_main, &bw1) == 0);
+    int cfd1 = accept(lfd, NULL, NULL);
+    REQUIRE(cfd1 >= 0);
+    sync_on_barrier_go(ctx, &go1);
+    int afd1 = accept(lfd, NULL, NULL);
+    if (afd1 >= 0) close(afd1);
+    close(cfd1);
+    pthread_join(th1, NULL);
+    CHECK(atomic_load(&bw1.done));
+    CHECK(bw1.rc == DSM_OK);
+
+    /* Ronda 2: un BARRIER_GO(gen=1) retransmitido no debe liberar la espera. */
+    barrier_waiter_t bw2 = {
+        .barrier_id = remote_bid,
+        .n          = 2u,
+        .done       = false,
+        .rc         = DSM_ERR_TIMEOUT
+    };
+    pthread_t th2;
+    REQUIRE(pthread_create(&th2, NULL, barrier_waiter_main, &bw2) == 0);
+    int cfd2 = accept(lfd, NULL, NULL);
+    REQUIRE(cfd2 >= 0);
+
+    sync_on_barrier_go(ctx, &go1);
+    int afd2 = accept(lfd, NULL, NULL);
+    if (afd2 >= 0) close(afd2);
+    usleep(80000);
+    CHECK(!atomic_load(&bw2.done));
+
+    /* El BARRIER_GO(gen=2) correspondiente a la ronda 2 sí debe despertarla. */
+    uint32_t g2_net = htonl(2u);
+    dsm_msg_t go2 = go1;
+    go2.payload = &g2_net;
+    sync_on_barrier_go(ctx, &go2);
+    int afd3 = accept(lfd, NULL, NULL);
+    if (afd3 >= 0) close(afd3);
+    close(cfd2);
+
+    pthread_join(th2, NULL);
+    CHECK(atomic_load(&bw2.done));
+    CHECK(bw2.rc == DSM_OK);
+
+    close(lfd);
+    dsm_thread_detach();
+    CHECK(dsm_finalize() == DSM_OK);
+    unlink(conf);
+    return 0;
+}
+
+/* La llegada de LOCK_REQ tras LOCK_STATE no duplica la entrada en la cola y
+ * la migración aplica el estado propio antes de marcar al nodo como reportado. */
+static int test_lock_migrate_and_req_dedup(void)
+{
+    dsm_ctx_t *ctx = dsm_ctx_create_test();
+    REQUIRE(ctx != NULL);
+
+    ctx->cfg.vnodes_per_mb = 16u;
+    ctx->cfg.page_size     = PAGE_BYTES;
+    ctx->memb.cfg          = &ctx->cfg;
+
+    pthread_rwlock_wrlock(&ctx->memb.rw);
+    ctx->memb.self_slot = 0u;
+    ctx->memb.present[0] |= 1u;
+    ctx->memb.nodes[0].slot = 0u;
+    ctx->memb.nodes[0].state = DSM_NODE_ALIVE;
+    ctx->memb.nodes[0].mem_pages = 1024u;
+    ctx->memb.present[0] |= (uint8_t)(1u << 1u);
+    ctx->memb.nodes[1].slot = 1u;
+    ctx->memb.nodes[1].state = DSM_NODE_ALIVE;
+    ctx->memb.nodes[1].mem_pages = 1024u;
+    ctx->memb.present[0] |= (uint8_t)(1u << 2u);
+    ctx->memb.nodes[2].slot = 2u;
+    ctx->memb.nodes[2].state = DSM_NODE_ALIVE;
+    ctx->memb.nodes[2].mem_pages = 1024u;
+    memset(ctx->memb.nodes[0].uuid, 0x11, 16);
+    memset(ctx->memb.nodes[1].uuid, 0x22, 16);
+    memset(ctx->memb.nodes[2].uuid, 0x33, 16);
+    pthread_rwlock_unlock(&ctx->memb.rw);
+    (void)ring_build(&ctx->ring, &ctx->memb);
+
+    uint32_t lock_id = 0;
+    for (uint32_t id = 1; id < 100000u; id++) {
+        if (ring_home_of(ctx, id) == 0u) {
+            lock_id = id;
+            break;
+        }
+    }
+    REQUIRE(lock_id != 0);
+
+    /* Caso 1: LOCK_STATE instala (1, req=77) en espera y un LOCK_REQ repetido
+     * del mismo par no debe duplicar la cola. */
+    uint8_t st_buf[DSM_LOCK_STATE_HDR_LEN + DSM_LOCK_STATE_REC_LEN];
+    lock_state_wire_t st = { .epoch = 1u, .dead_slot = 2u, .slot = 1u, .count = 1u };
+    lock_state_rec_t rec = { .lock_id = lock_id, .req_id = 77u, .owner = 0u };
+    size_t st_len = dsm_pack_lock_state(&st, &rec, st_buf);
+
+    /* El nodo 0 sostiene temporalmente el cerrojo para que el estado entrante
+     * quede en cola sin concesión inmediata. */
+    pthread_mutex_lock(&ctx->sync.mu);
+    ctx->sync.held[0].active  = 1;
+    ctx->sync.held[0].lock_id = lock_id;
+    ctx->sync.held[0].req_id  = 55u;
+    ctx->sync.held[0].owner   = pthread_self();
+    pthread_mutex_unlock(&ctx->sync.mu);
+
+    dsm_msg_t m_st;
+    memset(&m_st, 0, sizeof(m_st));
+    m_st.hdr.magic         = DSM_MAGIC;
+    m_st.hdr.cluster_id    = ctx->cfg.cluster_id;
+    m_st.hdr.proto_version = DSM_PROTO_VERSION;
+    m_st.hdr.type          = MSG_LOCK_STATE;
+    m_st.hdr.src_slot      = 1u;
+    m_st.hdr.dst_slot      = 0u;
+    m_st.hdr.epoch         = 1u;
+    m_st.hdr.payload_len   = (uint32_t)st_len;
+    m_st.payload           = st_buf;
+    sync_on_lock_state(ctx, &m_st);
+
+    dsm_msg_t m_req;
+    memset(&m_req, 0, sizeof(m_req));
+    m_req.hdr.magic         = DSM_MAGIC;
+    m_req.hdr.cluster_id    = ctx->cfg.cluster_id;
+    m_req.hdr.proto_version = DSM_PROTO_VERSION;
+    m_req.hdr.type          = MSG_LOCK_REQ;
+    m_req.hdr.src_slot      = 1u;
+    m_req.hdr.dst_slot      = 0u;
+    m_req.hdr.req_id        = 77u;
+    m_req.hdr.page_id       = lock_id;
+    m_req.hdr.epoch         = 1u;
+    sync_on_lock_req(ctx, &m_req);
+
+    pthread_mutex_lock(&ctx->sync.mu);
+    dsm_lock_dir_t *e = NULL;
+    for (int i = 0; i < DSM_LOCK_SLOTS; i++) {
+        if (ctx->sync.locks[i].used && ctx->sync.locks[i].lock_id == lock_id) {
+            e = &ctx->sync.locks[i];
+            break;
+        }
+    }
+    REQUIRE(e != NULL);
+    CHECK(e->owner_slot == 0u);
+    CHECK(e->owner_req == 55u);
+    CHECK(e->count == 1u);
+    pthread_mutex_unlock(&ctx->sync.mu);
+
+    ring_free(&ctx->ring);
+    dist_destroy(ctx);
+    sync_destroy(ctx);
+    net_destroy(ctx);
+    membership_destroy(ctx);
+    pthread_cond_destroy(&ctx->alloc.sync_cv);
+    pthread_mutex_destroy(&ctx->alloc.mu);
+    free(ctx);
+    return 0;
+}
+
 int main(void)
 {
     /* La salida se lee desde un archivo cuando la suite se ejecuta en serie:
@@ -1172,6 +1414,8 @@ int main(void)
     RUN_TEST(test_two_threads_contend);
     RUN_TEST(test_unlock_requires_owner);
     RUN_TEST(test_two_nodes_lock_and_barrier);
+    RUN_TEST(test_barrier_stale_go_ignored);
+    RUN_TEST(test_lock_migrate_and_req_dedup);
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;
 }

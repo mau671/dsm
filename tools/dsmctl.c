@@ -948,6 +948,10 @@ int main(int argc, char **argv)
         }
     } else if (is_html && npos > 0) {
         /* El directorio de salida es el único argumento. */
+        if (npos > 1) {
+            fprintf(stderr, "dsmctl: argumento sobrante '%s'\n", positional[1]);
+            return 1;
+        }
     } else if (npos > 0) {
         fprintf(stderr, "dsmctl: '%s' no acepta argumentos posicionales\n",
                 command);
