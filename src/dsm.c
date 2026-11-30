@@ -176,6 +176,8 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
     }
     rc = msi_init(ctx);
     if (rc != DSM_OK) {
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         net_destroy(ctx);
         membership_destroy(ctx);
         faultq_destroy();
@@ -186,7 +188,10 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
 
     rc = dist_init(ctx);
     if (rc != DSM_OK) {
+        sync_destroy(ctx);
         msi_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         net_destroy(ctx);
         membership_destroy(ctx);
         faultq_destroy();
@@ -199,7 +204,10 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
     if (rc != DSM_OK) {
         DSM_LOG_ERR("Fallo al inicializar subsistema de memoria virtual: %s", dsm_strerror(rc));
         dist_destroy(ctx);
+        sync_destroy(ctx);
         msi_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         net_destroy(ctx);
         membership_destroy(ctx);
         faultq_destroy();
@@ -211,7 +219,10 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         DSM_LOG_ERR("Fallo al inicializar el subsistema de redundancia RAID: %s", dsm_strerror(rc));
         dsm_mem_destroy(&ctx->mem);
         dist_destroy(ctx);
+        sync_destroy(ctx);
         msi_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         net_destroy(ctx);
         membership_destroy(ctx);
         faultq_destroy();
@@ -225,7 +236,10 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         raid_shutdown(ctx);
         dsm_mem_destroy(&ctx->mem);
         dist_destroy(ctx);
+        sync_destroy(ctx);
         msi_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         net_destroy(ctx);
         membership_destroy(ctx);
         faultq_destroy();
@@ -243,7 +257,10 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         raid_shutdown(ctx);
         dsm_mem_destroy(&ctx->mem);
         dist_destroy(ctx);
+        sync_destroy(ctx);
         msi_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         net_destroy(ctx);
         membership_destroy(ctx);
         faultq_destroy();
@@ -265,8 +282,12 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         dsm_sig_restore();
         dsm_mem_destroy(&ctx->mem);
         msi_destroy(ctx);
+        sync_destroy(ctx);
+        ring_free(&ctx->ring);
         faultq_destroy();
         membership_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         free(ctx);
         return rc;
     }
@@ -292,8 +313,12 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         dsm_sig_restore();
         dsm_mem_destroy(&ctx->mem);
         msi_destroy(ctx);
+        sync_destroy(ctx);
+        ring_free(&ctx->ring);
         faultq_destroy();
         membership_destroy(ctx);
+        pthread_cond_destroy(&ctx->alloc.sync_cv);
+        pthread_mutex_destroy(&ctx->alloc.mu);
         free(ctx);
         return rc;
     }
@@ -304,6 +329,46 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
     return DSM_OK;
 }
 
+/* Persiste las páginas modificadas localmente en sus custodios vivos antes de
+ * anunciar la salida del nodo. */
+static void dsm_flush_modified_before_leave(dsm_ctx_t *ctx)
+{
+    if (!ctx || !ctx->mem.local) return;
+
+    bool has_peers = false;
+    pthread_rwlock_rdlock(&ctx->memb.rw);
+    for (uint32_t s = 0; s < MAX_NODES; s++) {
+        if (s == ctx->memb.self_slot) continue;
+        if (membership_slot_present(ctx, s) &&
+            ctx->memb.nodes[s].state != DSM_NODE_DEAD) {
+            has_peers = true;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&ctx->memb.rw);
+    if (!has_peers) return;
+
+    for (uint32_t p = 0; p < ctx->mem.npages; p++) {
+        dsm_mem_stripe_lock(&ctx->mem, p);
+        uint8_t state = ctx->mem.local[p].state;
+        dsm_mem_stripe_unlock(&ctx->mem, p);
+        if (state != DSM_PAGE_M) continue;
+
+        uint32_t home = ring_home_of(ctx, p);
+        if (home != ctx->memb.self_slot && !membership_is_alive(ctx, home)) {
+            continue;
+        }
+        if (msi_writeback_page(ctx, p) == DSM_OK) {
+            dsm_mem_stripe_lock(&ctx->mem, p);
+            if (ctx->mem.local[p].state == DSM_PAGE_M) {
+                (void)dsm_mem_set_prot(&ctx->mem, p, PROT_READ);
+                ctx->mem.local[p].state = DSM_PAGE_S;
+            }
+            dsm_mem_stripe_unlock(&ctx->mem, p);
+        }
+    }
+}
+
 dsm_status_t dsm_finalize(void)
 {
     dsm_ctx_t *ctx = dsm_ctx_get();
@@ -312,6 +377,9 @@ dsm_status_t dsm_finalize(void)
     }
 
     DSM_LOG_INFO("Finalizando subsistema DSM en nodo %u", ctx->memb.self_slot);
+
+    /* 0. Persistir páginas modificadas en los custodios vivos antes de salir. */
+    dsm_flush_modified_before_leave(ctx);
 
     /* 1. Unir el hilo de reconstruccion antes de cortar la red: puede estar
      * esperando STRIPE_DATA y necesita workers y listener todavia vivos. */
@@ -337,7 +405,7 @@ dsm_status_t dsm_finalize(void)
     dsm_sig_restore();
     dsm_mem_destroy(&ctx->mem);
 
-    /* 6. Destruir modulos restantes */
+    /* 7. Destruir modulos restantes */
     msi_destroy(ctx);
     sync_destroy(ctx);
     ring_free(&ctx->ring);
@@ -545,8 +613,7 @@ static void alloc_note_freed(dsm_ctx_t *ctx, uint32_t first, uint32_t npages)
 }
 
 /* Instantánea del mapa global para WELCOME. La marca de agua ocupa el primer
- * registro y los huecos los siguientes; los bloques vivos quedan implícitos
- * como el complemento de los huecos por debajo de la marca. */
+ * registro, seguida de los huecos libres y los bloques vivos conocidos. */
 uint32_t dsm_alloc_export(dsm_ctx_t *ctx, alloc_rec_t *recs, uint32_t cap)
 {
     if (!ctx || !recs || cap == 0) return 0;
@@ -573,9 +640,23 @@ uint32_t dsm_alloc_export(dsm_ctx_t *ctx, alloc_rec_t *recs, uint32_t cap)
         recs[count].reserved   = DSM_ALLOC_REC_HOLE;
         count++;
     }
+
+    for (uint32_t i = 0; i < ctx->alloc.depth && count < cap; i++) {
+        const alloc_block_t *b = &ctx->alloc.stack[i];
+        if (b->npages == 0 || b->retiring) continue;
+        recs[count].alloc_id   = b->alloc_id;
+        recs[count].first_page = b->first_page;
+        recs[count].npages     = b->npages;
+        recs[count].slot       = b->owner_slot;
+        recs[count].pid        = b->pid;
+        recs[count].reserved   = DSM_ALLOC_REC_LIVE;
+        count++;
+    }
     pthread_mutex_unlock(&ctx->alloc.mu);
     return count;
 }
+
+static uint32_t alloc_stack_slot(dsm_alloc_t *a);
 
 /* Incorpora la instantánea de un coordinador. La marca de agua solo avanza y
  * los huecos se reemplazan por los de la instantánea vigente: reintroducir el
@@ -611,6 +692,12 @@ void dsm_alloc_import(dsm_ctx_t *ctx, const alloc_rec_t *recs, uint32_t count)
     ctx->alloc.map_valid  = true;
     ctx->alloc.nholes     = 0;
 
+    for (uint32_t i = 0; i < ctx->alloc.depth; i++) {
+        if (!ctx->alloc.stack[i].local_owned && !ctx->alloc.stack[i].retiring) {
+            ctx->alloc.stack[i].npages = 0;
+        }
+    }
+
     for (uint32_t i = 0; i < count; i++) {
         if (recs[i].reserved == DSM_ALLOC_REC_WATERMARK) {
             if (recs[i].first_page > ctx->alloc.next_page) {
@@ -618,12 +705,44 @@ void dsm_alloc_import(dsm_ctx_t *ctx, const alloc_rec_t *recs, uint32_t count)
             }
             continue;
         }
-        if (recs[i].reserved != DSM_ALLOC_REC_HOLE) continue;
-        if (recs[i].npages == 0) continue;
-        uint64_t end = (uint64_t)recs[i].first_page + recs[i].npages;
-        if (end > ctx->alloc.next_page) continue;
-        if (ctx->alloc.nholes >= ALLOC_HOLE_MAX) break;
-        alloc_hole_add(&ctx->alloc, recs[i].first_page, recs[i].npages);
+        if (recs[i].reserved == DSM_ALLOC_REC_HOLE) {
+            if (recs[i].npages == 0) continue;
+            uint64_t end = (uint64_t)recs[i].first_page + recs[i].npages;
+            if (end > ctx->alloc.next_page) continue;
+            if (ctx->alloc.nholes >= ALLOC_HOLE_MAX) break;
+            alloc_hole_add(&ctx->alloc, recs[i].first_page, recs[i].npages);
+            continue;
+        }
+        if (recs[i].reserved == DSM_ALLOC_REC_LIVE) {
+            if (recs[i].npages == 0) continue;
+            uint64_t end = (uint64_t)recs[i].first_page + recs[i].npages;
+            if (end > ctx->alloc.next_page) {
+                ctx->alloc.next_page = (uint32_t)end;
+            }
+            bool dup = false;
+            for (uint32_t j = 0; j < ctx->alloc.depth; j++) {
+                alloc_block_t *b = &ctx->alloc.stack[j];
+                if (b->npages != 0 && !b->retiring &&
+                    b->first_page == recs[i].first_page &&
+                    b->npages == recs[i].npages) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            uint32_t s = alloc_stack_slot(&ctx->alloc);
+            if (s < ALLOC_STACK_MAX) {
+                if (s == ctx->alloc.depth) ctx->alloc.depth++;
+                alloc_block_t *b = &ctx->alloc.stack[s];
+                b->first_page  = recs[i].first_page;
+                b->npages      = recs[i].npages;
+                b->alloc_id    = recs[i].alloc_id;
+                b->pid         = recs[i].pid;
+                b->owner_slot  = recs[i].slot;
+                b->local_owned = false;
+                b->retiring    = false;
+            }
+        }
     }
     pthread_mutex_unlock(&ctx->alloc.mu);
 }
@@ -899,7 +1018,8 @@ static uint32_t alloc_live_members(dsm_ctx_t *ctx)
 /* Registra un bloque vivo en la pila local. El llamador ya verificó que hay
  * una entrada libre con alloc_stack_slot(). */
 static void alloc_block_register(dsm_ctx_t *ctx, uint32_t slot, uint32_t first,
-                                 uint32_t npages)
+                                 uint32_t npages, uint32_t owner_slot,
+                                 uint32_t pid, bool local_owned)
 {
     dsm_alloc_t *a = &ctx->alloc;
 
@@ -908,11 +1028,21 @@ static void alloc_block_register(dsm_ctx_t *ctx, uint32_t slot, uint32_t first,
         a->depth++;
     }
     alloc_block_t *b = &a->stack[slot];
-    b->first_page = first;
-    b->npages     = npages;
-    b->alloc_id   = a->alloc_id;
-    b->pid        = (uint32_t)getpid();
-    b->retiring   = false;
+    b->first_page  = first;
+    b->npages      = npages;
+    b->alloc_id    = a->alloc_id;
+    b->pid         = pid;
+    b->owner_slot  = owner_slot;
+    b->local_owned = local_owned;
+    b->retiring    = false;
+}
+
+static bool alloc_is_synced(dsm_ctx_t *ctx)
+{
+    pthread_mutex_lock(&ctx->alloc.mu);
+    bool synced = ctx->alloc.map_synced;
+    pthread_mutex_unlock(&ctx->alloc.mu);
+    return synced;
 }
 
 /* Envía una petición de espacio al coordinador y espera su respuesta. Un
@@ -965,7 +1095,7 @@ dsm_status_t dsm_alloc(uint64_t size, void **out)
     if (coord == DSM_SLOT_NONE) return DSM_ERR_NOT_INIT;
     bool is_coord  = (coord == self);
 
-    if (is_coord && !ctx->alloc.map_synced) {
+    if (is_coord && !alloc_is_synced(ctx)) {
         dsm_status_t sync_rc = alloc_takeover_sync(ctx);
         if (sync_rc != DSM_OK) return sync_rc;
     }
@@ -1020,7 +1150,8 @@ dsm_status_t dsm_alloc(uint64_t size, void **out)
             ctx->alloc.next_page += npages;
         }
 
-        alloc_block_register(ctx, slot, first, npages);
+        alloc_block_register(ctx, slot, first, npages, self, (uint32_t)getpid(),
+                             true);
         ctx->alloc.map_seq++;
         pthread_mutex_unlock(&ctx->alloc.mu);
         alloc_broadcast_map(ctx);
@@ -1088,7 +1219,8 @@ dsm_status_t dsm_alloc(uint64_t size, void **out)
             return DSM_ERR_NO_SPACE;
         }
 
-        alloc_block_register(ctx, slot, first, npages);
+        alloc_block_register(ctx, slot, first, npages, self, (uint32_t)getpid(),
+                             true);
         /* Cota superior observada, útil si este nodo llega a coordinar. */
         if ((uint64_t)first + npages > ctx->alloc.next_page) {
             ctx->alloc.next_page = first + npages;
@@ -1128,7 +1260,7 @@ dsm_status_t dsm_free(void *ptr, uint64_t size)
     if (coord == DSM_SLOT_NONE) return DSM_ERR_NOT_INIT;
     bool is_coord  = (coord == self);
 
-    if (is_coord && !ctx->alloc.map_synced) {
+    if (is_coord && !alloc_is_synced(ctx)) {
         dsm_status_t sync_rc = alloc_takeover_sync(ctx);
         if (sync_rc != DSM_OK) return sync_rc;
     }
@@ -1143,6 +1275,7 @@ dsm_status_t dsm_free(void *ptr, uint64_t size)
     alloc_block_t *blk = NULL;
     for (uint32_t i = 0; i < ctx->alloc.depth; i++) {
         if (ctx->alloc.stack[i].npages != 0 &&
+            ctx->alloc.stack[i].local_owned &&
             !ctx->alloc.stack[i].retiring &&
             ctx->alloc.stack[i].first_page == first) {
             blk = &ctx->alloc.stack[i];
@@ -1258,6 +1391,59 @@ uint32_t dsm_alloc_free_pages(dsm_ctx_t *ctx)
     return (free_pages > UINT32_MAX) ? UINT32_MAX : (uint32_t)free_pages;
 }
 
+bool dsm_alloc_page_owner(dsm_ctx_t *ctx, uint32_t page, uint32_t *out_slot,
+                          uint32_t *out_pid, uint32_t *out_order)
+{
+    if (!ctx) return false;
+    bool found = false;
+
+    pthread_mutex_lock(&ctx->alloc.mu);
+    for (uint32_t i = 0; i < ctx->alloc.depth; i++) {
+        const alloc_block_t *b = &ctx->alloc.stack[i];
+        if (b->npages == 0 || b->retiring) continue;
+        uint64_t end = (uint64_t)b->first_page + b->npages;
+        if (page >= b->first_page && (uint64_t)page < end) {
+            if (out_slot)  *out_slot  = b->owner_slot;
+            if (out_pid)   *out_pid   = b->pid;
+            if (out_order) *out_order = page - b->first_page;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->alloc.mu);
+    return found;
+}
+
+uint32_t dsm_alloc_block_slot(dsm_ctx_t *ctx, uint32_t first_page,
+                              uint32_t npages, uint32_t *out_pid,
+                              uint32_t *out_alloc_id)
+{
+    if (!ctx) return DSM_SLOT_NONE;
+    uint32_t slot = DSM_SLOT_NONE;
+
+    pthread_mutex_lock(&ctx->alloc.mu);
+    const alloc_block_t *match = NULL;
+    for (uint32_t i = 0; i < ctx->alloc.depth; i++) {
+        const alloc_block_t *b = &ctx->alloc.stack[i];
+        if (b->npages == 0 || b->retiring) continue;
+        if (b->first_page == first_page && b->npages == npages) {
+            match = b;
+            break;
+        }
+        uint64_t end = (uint64_t)b->first_page + b->npages;
+        if (!match && first_page >= b->first_page && (uint64_t)first_page < end) {
+            match = b;
+        }
+    }
+    if (match) {
+        slot = match->owner_slot;
+        if (out_pid)      *out_pid      = match->pid;
+        if (out_alloc_id) *out_alloc_id = match->alloc_id;
+    }
+    pthread_mutex_unlock(&ctx->alloc.mu);
+    return slot;
+}
+
 /* Retira cada página del protocolo de coherencia y después borra su contenido,
  * la marca Invalid y le quita permisos. El retiro se completa antes de tocar
  * el estado local: si una página no puede liberarse, el bloque queda intacto y
@@ -1354,7 +1540,7 @@ void dsm_alloc_on_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
             alloc_send_response(ctx, m, MSG_ALLOC_RESP, &out);
             return;
         }
-        if (!ctx->alloc.map_synced &&
+        if (!alloc_is_synced(ctx) &&
             alloc_takeover_sync(ctx) != DSM_OK) {
             out.status     = DSM_ST_BUSY;
             out.first_page = ctx->memb.self_slot;
@@ -1392,7 +1578,13 @@ void dsm_alloc_on_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
             } else {
                 out.first_page = first;
                 out.status     = DSM_ST_OK;
-                ctx->alloc.alloc_id++;
+                uint32_t s = alloc_stack_slot(&ctx->alloc);
+                if (s < ALLOC_STACK_MAX) {
+                    alloc_block_register(ctx, s, first, in.npages,
+                                         m->hdr.src_slot, in.pid, false);
+                } else {
+                    ctx->alloc.alloc_id++;
+                }
                 ctx->alloc.map_seq++;
             }
             pthread_mutex_unlock(&ctx->alloc.mu);
@@ -1420,7 +1612,7 @@ void dsm_free_on_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
             alloc_send_response(ctx, m, MSG_FREE_RESP, &out);
             return;
         }
-        if (!ctx->alloc.map_synced &&
+        if (!alloc_is_synced(ctx) &&
             alloc_takeover_sync(ctx) != DSM_OK) {
             out.status     = DSM_ST_BUSY;
             out.first_page = ctx->memb.self_slot;

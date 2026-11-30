@@ -104,6 +104,7 @@ uint64_t msi_page_generation(dsm_ctx_t *ctx, uint32_t page);
 
 int msi_page_wait(dsm_ctx_t *ctx, uint32_t page, fault_slot_t *slot,
                   uint64_t since, uint32_t timeout_ms);
+void msi_page_wake(dsm_ctx_t *ctx, uint32_t page);
 
 void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m);
 

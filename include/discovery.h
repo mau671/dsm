@@ -8,7 +8,7 @@
 #include "dsm_types.h"
 #include "wire.h"
 
-/* Estructura de información de un nodo en la membresía local (56 B) */
+/* Estructura de información de un nodo en la membresía local (64 B) */
 typedef struct {
     uint8_t  uuid[16];
     uint64_t incarnation;

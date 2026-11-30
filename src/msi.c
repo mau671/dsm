@@ -457,6 +457,12 @@ static void page_done_broadcast(dsm_ctx_t *ctx, uint32_t page)
     pthread_mutex_unlock(&ctx->msi.wait_mu);
 }
 
+void msi_page_wake(dsm_ctx_t *ctx, uint32_t page)
+{
+    if (!ctx) return;
+    page_done_broadcast(ctx, page);
+}
+
 /* Generación de finalizaciones de una página. El despachador la captura antes
  * de intentar el fallo y la entrega a msi_page_wait, de modo que una
  * finalización publicada entre el rechazo y el encolado no se pierda: la
@@ -590,13 +596,12 @@ static int page_apply(dsm_ctx_t *ctx, uint32_t page, dsm_page_state_t state,
                        current == DSM_PAGE_IM_PEND ||
                        current == DSM_PAGE_SM_PEND;
         /* Una invalidación recibida mientras la petición estaba en vuelo deja
-         * la página en I; la respuesta es posterior a esa invalidación y su
-         * tseq ya superó la secuencia vista, así que debe instalarse. También
-         * se instala M sobre S (la copia S es de solo lectura y no puede tener
-         * escrituras más nuevas); omitirlo dejaba al home creyendo que poseía
-         * M mientras su página seguía en S, y el hilo repetía el fallo para
-         * siempre. Solo se omite cuando la copia local ya es igual o más
-         * fuerte: M sobre M y S sobre M o S. */
+         * la página en I; la respuesta posterior ya supera esa secuencia vista y
+         * debe instalarse. También se instala M sobre S (la copia S es de solo
+         * lectura y no puede contener escrituras más recientes); de lo
+         * contrario el home quedaría en M mientras su vista sigue en S. Solo se
+         * omite cuando la copia local ya es igual o más fuerte: M sobre M y S
+         * sobre M o S. */
         bool superseded = (current == state) ||
                           (state == DSM_PAGE_S && current == DSM_PAGE_M);
         if (!pending && current != DSM_PAGE_I && superseded) {
@@ -1075,6 +1080,11 @@ void msi_abort_waits(dsm_ctx_t *ctx)
 
 static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
 {
+    if (ctx->cfg.redundancy && raid_page_rebuilding(ctx, page)) {
+        int wrc = raid_wait_page_ready(ctx, page, msi_ack_timeout_ms(ctx));
+        if (wrc != DSM_OK) return wrc;
+    }
+
     int acq = home_txn_acquire(ctx, page, NULL, NULL);
     if (acq != DSM_OK) return acq;
 
@@ -1155,17 +1165,20 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
                entry.owner != DSM_SLOT_NONE &&
                entry.owner != ctx->memb.self_slot &&
                !owner_alive(ctx, entry.owner)) {
-        /* LIMITACIÓN: owner muerto en M: el respaldo no se usa porque puede
-         * contener una versión anterior a la única escritura pendiente.
-         *
-         * Decisión: se reporta DSM_ERR_NODE_DOWN y no DSM_ERR_BUSY. La
-         * condición es permanente —nadie devolverá la copia en M— así que
-         * reintentar no la resuelve; el error terminal hace que el
-         * despachador despierte la ranura de inmediato, sin ciclos de
-         * espera, y el hilo de aplicación decide al reintentar el acceso.
-         * El estado local ya quedó invalidado por el llamador. */
-        result = DSM_ERR_NODE_DOWN;
-        goto out;
+        /* Si el custodio conserva un respaldo persistido (por dsm_sync o cierre
+         * previo), se sirve esa versión y se retira al dueño caído; solo es
+         * terminal cuando no existe ningún respaldo utilizable. */
+        if (dsm_mem_backing_has(&ctx->mem, page) &&
+            dsm_mem_backing_load(&ctx->mem, page, data) == DSM_OK) {
+            owner_lost = true;
+            if (entry.owner < MAX_NODES) {
+                copyset_clear(&entry, entry.owner);
+            }
+        } else {
+            free(data);
+            result = DSM_ERR_NODE_DOWN;
+            goto out;
+        }
     } else if (local_owner) {
         /* Antes de copiar, cerrar escritura impide que un hilo pierda el
          * valor que debe entregar al degradarse de M a S. */
@@ -1252,7 +1265,9 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
         /* Se conserva el resto del copyset: una copia de lectura remota que
          * no se invalidó sigue siendo válida y debe poder invalidarse después. */
         copyset_set(&entry, ctx->memb.self_slot);
-        if (!owner_lost && previous_owner != DSM_SLOT_NONE) {
+        if (owner_lost && previous_owner != DSM_SLOT_NONE) {
+            copyset_clear(&entry, previous_owner);
+        } else if (!owner_lost && previous_owner != DSM_SLOT_NONE) {
             copyset_set(&entry, previous_owner);
         }
     }
@@ -1451,6 +1466,11 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
     }
     dsm_mem_stripe_unlock(&ctx->mem, page);
 
+    if (ctx->cfg.redundancy && raid_page_rebuilding(ctx, page)) {
+        int wrc = raid_wait_page_ready(ctx, page, msi_ack_timeout_ms(ctx));
+        if (wrc != DSM_OK) return wrc;
+    }
+
     uint32_t previous = DSM_SLOT_NONE;
     uint32_t home = home_resolve(ctx, page, &previous);
 
@@ -1489,9 +1509,8 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
 
     /* La transición a pendiente es atómica con la comprobación del estado:
      * si otro fallo de esta página ya la dejó pendiente, este hilo no
-     * sobrescribe ese estado ni inicia una segunda petición. Dos fallos
-     * simultáneos ya no pueden pisarse el IS_PEND/IM_PEND/SM_PEND y provocar
-     * la cascada de respuestas rechazadas por page_apply. */
+     * sobrescribe ese estado ni inicia una segunda petición, evitando respuestas
+     * conflictivas en page_apply. */
     dsm_mem_stripe_lock(&ctx->mem, page);
     current = ctx->mem.local[page].state;
     if ((!write && (current == DSM_PAGE_S || current == DSM_PAGE_M)) ||
@@ -1537,6 +1556,25 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
                             write ? DSM_ACCESS_WRITE : DSM_ACCESS_READ,
                             DSM_FLAG_WANT_DATA, NULL, 0, &status, rx, &rx_len,
                             0, &resp_tseq);
+    if (ctx->cfg.redundancy && rc == DSM_OK && status == DSM_ST_BUSY) {
+        /* El custodio puede estar completando la reconstrucción tras una baja;
+         * se aguarda brevemente antes de devolver BUSY al despachador. */
+        for (uint32_t try = 0; try < 20u && rc == DSM_OK && status == DSM_ST_BUSY; try++) {
+            if (raid_page_rebuilding(ctx, page)) {
+                (void)raid_wait_page_ready(ctx, page, msi_ack_timeout_ms(ctx));
+            } else {
+                sleep_ms(25);
+            }
+            rx_len = ctx->mem.page_size;
+            status = DSM_ST_OK;
+            resp_tseq = 0;
+            rc = dsm_net_rpc_ex(ctx, home, MSG_PAGE_REQUEST, page,
+                                seen_tseq,
+                                write ? DSM_ACCESS_WRITE : DSM_ACCESS_READ,
+                                DSM_FLAG_WANT_DATA, NULL, 0, &status, rx,
+                                &rx_len, 0, &resp_tseq);
+        }
+    }
     if (rc == DSM_OK && status == DSM_ST_OK) {
         rc = page_apply(ctx, page, write ? DSM_PAGE_M : DSM_PAGE_S,
                         rx, rx_len, resp_tseq, true);
@@ -1651,6 +1689,11 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
         goto out;
     }
 
+    if (ctx->cfg.redundancy && raid_page_rebuilding(ctx, page)) {
+        send_nack(ctx, m, DSM_ST_BUSY);
+        goto out;
+    }
+
     if (!reserved) {
         bool contended = false;
         int acq = home_txn_acquire(ctx, page, m, &contended);
@@ -1715,12 +1758,25 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
                entry.owner != DSM_SLOT_NONE &&
                entry.owner != ctx->memb.self_slot &&
                !owner_alive(ctx, entry.owner)) {
-        /* Dueño muerto en M: no se sirve una copia del respaldo porque puede
-         * ser anterior a la única escritura pendiente. El rechazo es terminal;
-         * DSM_ST_NODE_DOWN distingue esta condición de un BUSY transitorio y
-         * evita que el solicitante reintente sin avanzar. */
-        send_nack(ctx, m, DSM_ST_NODE_DOWN);
-        goto out;
+        /* Si existe un respaldo persistido (por dsm_sync o cierre previo),
+         * se sirve y se limpia al dueño caído; solo se responde NODE_DOWN si no
+         * hay respaldo disponible. */
+        if (dsm_mem_backing_has(&ctx->mem, page)) {
+            data = malloc(ctx->mem.page_size);
+            if (!data) goto out;
+            if (dsm_mem_backing_load(&ctx->mem, page, data) == DSM_OK) {
+                data_len = ctx->mem.page_size;
+                owner_lost = true;
+            } else {
+                free(data);
+                data = NULL;
+                send_nack(ctx, m, DSM_ST_NODE_DOWN);
+                goto out;
+            }
+        } else {
+            send_nack(ctx, m, DSM_ST_NODE_DOWN);
+            goto out;
+        }
     } else if (owner_remote) {
         data = malloc(ctx->mem.page_size);
         if (!data) goto out;
@@ -1806,9 +1862,10 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
     /* El dueño que no pudo entregar la copia queda fuera del copyset; las
      * demás copias de lectura siguen siendo válidas y se invalidarán antes de
      * cualquier concesión de escritura. */
-    if (owner_lost && entry.owner < MAX_NODES) {
-        entry.copyset[entry.owner / 8u] &=
-            (uint8_t)~(1u << (entry.owner % 8u));
+    uint32_t lost_owner = (owner_lost && entry.owner < MAX_NODES)
+                              ? entry.owner : DSM_SLOT_NONE;
+    if (lost_owner != DSM_SLOT_NONE) {
+        copyset_clear(&entry, lost_owner);
     }
 
     if (!data) {
@@ -1835,10 +1892,12 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
         entry = ctx->msi.dir[page];
         entry.state = DSM_DIR_SHARED;
         entry.owner = DSM_SLOT_NONE;
-        /* Las copias de lectura de otros nodos siguen siendo válidas: el
-         * copyset se conserva para poder invalidarlas en la próxima
-         * concesión de escritura. Borrarlo aquí las dejaba vivas pero
-         * olvidadas, y sus lecturas posteriores devolvían contenido viejo. */
+        /* Las copias de lectura de otros nodos siguen siendo válidas y se
+         * conservan en el copyset para invalidarlas en la siguiente escritura;
+         * si el dueño anterior no entregó copia usable, queda fuera. */
+        if (lost_owner != DSM_SLOT_NONE) {
+            copyset_clear(&entry, lost_owner);
+        }
         copyset_set(&entry, requester);
         copyset_set(&entry, ctx->memb.self_slot);
         ctx->msi.dir[page] = entry;
@@ -2212,11 +2271,25 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
     uint32_t npages = ctx->mem.npages < ctx->msi.cap ? ctx->mem.npages : ctx->msi.cap;
 
     /* Un slot caído no puede conservar copias válidas: se retira de todos los
-     * copyset, no solo de las páginas cuyo home era ese nodo. De lo contrario
-     * la próxima concesión de escritura espera un acuse que nunca llegará. */
+     * copyset, no solo de las páginas cuyo home era ese nodo. Si una página en
+     * un home superviviente tenía al nodo caído como dueño M y conserva respaldo
+     * válido, se revierte a un estado servible para evitar rechazos NODE_DOWN. */
     pthread_mutex_lock(&ctx->msi.dir_mu);
     for (uint32_t page = 0; page < npages; page++) {
-        copyset_clear(&ctx->msi.dir[page], slot);
+        dir_entry_t *d = &ctx->msi.dir[page];
+        copyset_clear(d, slot);
+        if (ctx->msi.home_map[page] != slot &&
+            d->state == DSM_DIR_MODIFIED && d->owner == slot &&
+            dsm_mem_backing_has(&ctx->mem, page)) {
+            d->owner = DSM_SLOT_NONE;
+            d->state = DSM_DIR_UNCACHED;
+            memset(d->copyset, 0, sizeof(d->copyset));
+            d->version++;
+            uint32_t ntseq = d->tseq + 1u;
+            if (ntseq == 0) ntseq = 1u;
+            d->tseq = ntseq;
+            page_done_broadcast(ctx, page);
+        }
     }
     pthread_mutex_unlock(&ctx->msi.dir_mu);
 
@@ -2277,10 +2350,33 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
                          * copia de este nodo sigue valida: no se destruye. */
                         have = false;
                         transfer_failed = true;
+                    } else {
+                        /* El nuevo custodio registró la página como SHARED; si
+                         * este nodo la tenía en M debe degradarse a S para que
+                         * una escritura posterior genere fallo de coherencia. */
+                        dsm_mem_stripe_lock(&ctx->mem, page);
+                        if (ctx->mem.local[page].state == DSM_PAGE_M) {
+                            (void)dsm_mem_set_prot(&ctx->mem, page, PROT_READ);
+                            ctx->mem.local[page].state = DSM_PAGE_S;
+                        }
+                        dsm_mem_stripe_unlock(&ctx->mem, page);
                     }
                 }
             }
             free(data);
+        }
+
+        if (!have && !transfer_failed && new_home == ctx->memb.self_slot) {
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            bool already_installed =
+                (ctx->msi.home_map[page] == new_home &&
+                 ctx->msi.dir[page].state != DSM_DIR_UNCACHED &&
+                 dsm_mem_backing_has(&ctx->mem, page));
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+            if (already_installed) {
+                page_done_broadcast(ctx, page);
+                continue;
+            }
         }
 
         (void)dir_tseq_next(ctx, page);

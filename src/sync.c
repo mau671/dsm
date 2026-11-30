@@ -103,7 +103,11 @@ static uint32_t sync_timeout_ms(dsm_ctx_t *ctx)
 
 bool sync_epoch_stale(const dsm_ctx_t *ctx, uint64_t epoch)
 {
-    return epoch < ctx->sync.migrate_epoch;
+    dsm_sync_t *s = (dsm_sync_t *)&ctx->sync;
+    pthread_mutex_lock(&s->mu);
+    bool stale = epoch < s->migrate_epoch;
+    pthread_mutex_unlock(&s->mu);
+    return stale;
 }
 
 /* La migración puede adelantarse al broadcast de NODE_DOWN. Marcar la ranura
@@ -706,8 +710,11 @@ static void sync_lock_handoff(dsm_ctx_t *ctx, dsm_lock_dir_t *e)
 
         /* Si el plazo de recogida venció sin que llegaran todos los informes,
          * la entrega se reanuda con el estado acumulado. */
-        if (ctx->sync.migrate_active &&
-            mono_ms() >= ctx->sync.migrate_deadline_ms) {
+        pthread_mutex_lock(&ctx->sync.mu);
+        bool need_finalize = ctx->sync.migrate_active &&
+                             mono_ms() >= ctx->sync.migrate_deadline_ms;
+        pthread_mutex_unlock(&ctx->sync.mu);
+        if (need_finalize) {
             sync_migrate_finalize(ctx);
         }
 
@@ -1394,10 +1401,9 @@ static void sync_collect_state(dsm_ctx_t *ctx, uint64_t epoch,
         homes[i] = ring_home_of(ctx, raw[i].lock_id);
     }
 
-    /* Todo nodo vivo recibe exactamente un LOCK_STATE, aunque no tenga nada
-     * que informar. Contar como expectativa a un nodo que nunca envía su
-     * informe retenía las concesiones hasta el plazo completo de la
-     * migración. */
+    /* Todo nodo vivo envía exactamente un LOCK_STATE, aunque no tenga nada que
+     * informar, para evitar que la migración agote el plazo completo esperando
+     * un informe ausente. */
     uint32_t targets[MAX_NODES];
     uint32_t ntargets = 0;
     uint32_t self = ctx->memb.self_slot;
@@ -1474,12 +1480,12 @@ void sync_on_lock_migrate(dsm_ctx_t *ctx, const dsm_msg_t *m)
     }
     if (!m->payload || m->hdr.payload_len != DSM_LOCK_MIGRATE_WIRE_LEN) return;
     dsm_unpack_lock_migrate(m->payload, &mig);
-    DSM_LOG_INFO("LOCK_MIGRATE en slot %u: época %lu, muerto %u, propia %lu",
-                 ctx->memb.self_slot, (unsigned long)mig.epoch, mig.dead_slot,
-                 (unsigned long)ctx->sync.migrate_epoch);
     if (mig.dead_slot >= MAX_NODES || mig.dead_slot == ctx->memb.self_slot) return;
 
     pthread_mutex_lock(&ctx->sync.mu);
+    DSM_LOG_INFO("LOCK_MIGRATE en slot %u: época %lu, muerto %u, propia %lu",
+                 ctx->memb.self_slot, (unsigned long)mig.epoch, mig.dead_slot,
+                 (unsigned long)ctx->sync.migrate_epoch);
     if (mig.epoch < ctx->sync.migrate_epoch) {
         pthread_mutex_unlock(&ctx->sync.mu);
         return;

@@ -196,8 +196,8 @@ static void *listener_thread_main(void *arg)
             break;
         }
         if (pr == 0) continue;
-        if (pfd.revents & POLLNVAL) {
-            /* El cierre del descriptor de escucha es la senal de apagado. */
+        if (pfd.revents & (POLLNVAL | POLLERR | POLLHUP)) {
+            /* El cierre o shutdown del descriptor de escucha es la senal de apagado. */
             if (atomic_load(&ctx->running)) {
                 DSM_LOG_ERR("Descriptor de escucha invalido en el listener");
             }
@@ -217,8 +217,9 @@ static void *listener_thread_main(void *arg)
             if (atomic_load(&ctx->running)) {
                 DSM_LOG_ERR("accept sobre el listener fallo: %s", strerror(errno));
                 sleep_ms(10);
+                continue;
             }
-            continue;
+            break;
         }
 
         set_cloexec(cfd);
@@ -452,14 +453,10 @@ int net_start_listener(dsm_ctx_t *ctx)
 int net_stop_listener(dsm_ctx_t *ctx)
 {
     int rc = DSM_OK;
+    /* shutdown() despierta poll()/accept() en el listener sin cerrar el fd ni
+     * escribir ctx->net.listen_fd mientras listener_thread_main aun lo lee. */
     if (ctx->net.listen_fd >= 0) {
         shutdown(ctx->net.listen_fd, SHUT_RDWR);
-        /* Un cierre fallido no impide unir el hilo: el apagado continua. */
-        if (close(ctx->net.listen_fd) != 0) {
-            DSM_LOG_WARN("Cierre del socket de escucha fallo: %s", strerror(errno));
-            rc = DSM_ERR_NET;
-        }
-        ctx->net.listen_fd = -1;
     }
     if (ctx->net.listener) {
         int join_rc = pthread_join(ctx->net.listener, NULL);
@@ -468,6 +465,13 @@ int net_stop_listener(dsm_ctx_t *ctx)
             rc = DSM_ERR_NET;
         }
         ctx->net.listener = 0;
+    }
+    if (ctx->net.listen_fd >= 0) {
+        if (close(ctx->net.listen_fd) != 0) {
+            DSM_LOG_WARN("Cierre del socket de escucha fallo: %s", strerror(errno));
+            rc = DSM_ERR_NET;
+        }
+        ctx->net.listen_fd = -1;
     }
     return rc;
 }

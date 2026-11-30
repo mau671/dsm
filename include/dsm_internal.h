@@ -32,6 +32,8 @@ typedef struct {
     uint32_t npages;
     uint32_t alloc_id;
     uint32_t pid;            /* Proceso que hizo la reserva */
+    uint32_t owner_slot;     /* Ranura del nodo que hizo la reserva */
+    bool     local_owned;    /* Verdadero si este proceso puede liberarlo con dsm_free() */
     /**
      * dsm_free() retiró la entrada de la pila y libera sus páginas fuera del
      * mutex del mapa. Mientras está en curso, la ranura no se reutiliza.
@@ -173,5 +175,12 @@ void dsm_alloc_on_sync_state(dsm_ctx_t *ctx, const dsm_msg_t *m);
  * los que la lista de huecos ya devolvió. Un cliente no aporta memoria y
  * devuelve cero. */
 uint32_t dsm_alloc_free_pages(dsm_ctx_t *ctx);
+
+/* Consulta de metadatos de reserva de una página o bloque en el mapa local. */
+bool dsm_alloc_page_owner(dsm_ctx_t *ctx, uint32_t page, uint32_t *out_slot,
+                          uint32_t *out_pid, uint32_t *out_order);
+uint32_t dsm_alloc_block_slot(dsm_ctx_t *ctx, uint32_t first_page,
+                              uint32_t npages, uint32_t *out_pid,
+                              uint32_t *out_alloc_id);
 
 #endif /* DSM_INTERNAL_H */

@@ -23,7 +23,7 @@
 #define STACK_SIZE (64 * 1024)
 
 static struct sigaction g_old_sa;
-static bool g_sig_installed = false;
+static _Atomic bool g_sig_installed = false;
 
 /* Con SIG_IGN como disposición anterior no se puede devolver el control ni
  * reenviar la señal: el kernel reanuda la instrucción que falló y genera otro
@@ -169,8 +169,9 @@ static void sigsegv_handler(int sig, siginfo_t *info, void *ucontext_raw)
     if (!ctx) {
         /* Fuera de control de DSM: restaurar y dejar actuar la disposición
          * anterior. Con SIG_IGN el retorno repetiría el fallo sin fin. */
-        sigaction(SIGSEGV, &g_old_sa, NULL);
-        g_sig_installed = false;
+        if (atomic_exchange(&g_sig_installed, false)) {
+            sigaction(SIGSEGV, &g_old_sa, NULL);
+        }
         if (sigsegv_old_ignored()) _exit(128 + SIGSEGV);
         return;
     }
@@ -181,8 +182,9 @@ static void sigsegv_handler(int sig, siginfo_t *info, void *ucontext_raw)
          * Se restaura la disposición anterior y se devuelve el control para que
          * actúe. Si era SIG_IGN, el retorno reanuda la instrucción culpable y
          * el fallo se repite sin fin: se termina el proceso en ese caso. */
-        sigaction(SIGSEGV, &g_old_sa, NULL);
-        g_sig_installed = false;
+        if (atomic_exchange(&g_sig_installed, false)) {
+            sigaction(SIGSEGV, &g_old_sa, NULL);
+        }
         if (sigsegv_old_ignored()) _exit(128 + SIGSEGV);
         return;
     }
@@ -224,8 +226,9 @@ static void sigsegv_handler(int sig, siginfo_t *info, void *ucontext_raw)
         /* El despachador agotó el único camino posible para este fallo. Se
          * restaura la disposición anterior y se reenvía SIGSEGV; el abort queda
          * como cierre si la acción anterior no termina el proceso. */
-        sigaction(SIGSEGV, &g_old_sa, NULL);
-        g_sig_installed = false;
+        if (atomic_exchange(&g_sig_installed, false)) {
+            sigaction(SIGSEGV, &g_old_sa, NULL);
+        }
 
         /* Con SIG_IGN la señal reenviada se descarta y la instrucción se
          * reejecutaría en bucle. Se termina con el código de SIGSEGV. */
@@ -244,7 +247,7 @@ static void sigsegv_handler(int sig, siginfo_t *info, void *ucontext_raw)
 
 int dsm_sig_install(void)
 {
-    if (g_sig_installed) return DSM_OK;
+    if (atomic_load(&g_sig_installed)) return DSM_OK;
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -255,15 +258,14 @@ int dsm_sig_install(void)
     if (sigaction(SIGSEGV, &sa, &g_old_sa) != 0) {
         return DSM_ERR_MEM;
     }
-    g_sig_installed = true;
+    atomic_store(&g_sig_installed, true);
     return DSM_OK;
 }
 
 void dsm_sig_restore(void)
 {
-    if (g_sig_installed) {
+    if (atomic_exchange(&g_sig_installed, false)) {
         sigaction(SIGSEGV, &g_old_sa, NULL);
-        g_sig_installed = false;
     }
 }
 
