@@ -203,7 +203,7 @@ static int parse_ipv4(const char *val_str, uint32_t *out)
 #define KEY_DISCOVERY_GROUP     (1ULL << 32)
 #define KEY_DISCOVERY_PORT      (1ULL << 33)
 
-/* Rol del proceso segun DSM_NODE_MODE; se aplica despues de leer el archivo. */
+/* Rol del proceso segun DSM_MODE; se aplica despues de leer el archivo. */
 static int config_load_mode(dsm_config_t *cfg);
 
 /* Serializa solo las claves que deben coincidir en todos los nodos. El orden
@@ -505,13 +505,13 @@ int config_load(dsm_config_t *cfg, const char *path)
 /*
  * El rol del proceso (nodo completo o cliente) no vive en dsm.conf: el archivo
  * describe el cluster y lo comparten todos sus miembros, mientras que el rol es
- * una propiedad de cada proceso. Se toma de DSM_NODE_MODE para que dos procesos
+ * una propiedad de cada proceso. Se toma de DSM_MODE para que dos procesos
  * con el mismo archivo difieran solo en lo que aportan. Un valor desconocido es
  * un error de configuración y no un modo por defecto silencioso.
  */
 static int config_load_mode(dsm_config_t *cfg)
 {
-    const char *mode = getenv("DSM_NODE_MODE");
+    const char *mode = getenv("DSM_MODE");
     if (!mode || *mode == '\0') {
         cfg->client_mode = false;
         return DSM_OK;
@@ -525,7 +525,7 @@ static int config_load_mode(dsm_config_t *cfg)
         return DSM_OK;
     }
 
-    DSM_LOG_ERR("DSM_NODE_MODE inválido: '%s'; valores admitidos: node, client", mode);
+    DSM_LOG_ERR("DSM_MODE inválido: '%s'; valores admitidos: node, client", mode);
     return DSM_ERR_CONFIG;
 }
 

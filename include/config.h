@@ -61,7 +61,7 @@ typedef struct dsm_config {
     char     output_dir[256];
 
     /* Propiedad de este proceso, no del archivo compartido: se toma de la
-     * variable de entorno DSM_NODE_MODE. Un cliente usa la memoria del cluster
+     * variable de entorno DSM_MODE. Un cliente usa la memoria del cluster
      * sin aportar memoria ni custodiar páginas. */
     bool     client_mode;
 

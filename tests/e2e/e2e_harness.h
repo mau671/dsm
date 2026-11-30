@@ -374,11 +374,11 @@ static inline e2e_child_t *e2e_start_child(const char *name, const char *tag,
         close(output_pipe[1]);
         if (log_fd >= 0) close(log_fd);
 
-        if (tag) setenv("DSM_NODE_TAG", tag, 1);
+        if (tag) setenv("DSM_TAG", tag, 1);
         if (mode) {
-            setenv("DSM_NODE_MODE", mode, 1);
+            setenv("DSM_MODE", mode, 1);
         } else {
-            unsetenv("DSM_NODE_MODE");
+            unsetenv("DSM_MODE");
         }
         execv(argv[0], argv);
         _exit(127);

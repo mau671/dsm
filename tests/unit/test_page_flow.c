@@ -465,7 +465,7 @@ static void run_child(const char *conf_b, int status_fd, int cmd_fd)
         _exit(B_COMMAND_FAIL);
     }
 
-    setenv("DSM_NODE_TAG", "page_flow_b", 1);
+    setenv("DSM_TAG", "page_flow_b", 1);
     if (dsm_init(conf_b, 0) != DSM_OK) {
         child_report(status_fd, B_INIT_FAIL, b_reason(B_INIT_FAIL));
         _exit(B_INIT_FAIL);
@@ -644,7 +644,7 @@ static int run_scenario(uint16_t port_min, uint16_t port_max)
     status[1] = -1;
 
     /* A arranca solo: nadie mas escucha en el tramo elegido. */
-    setenv("DSM_NODE_TAG", "page_flow_a", 1);
+    setenv("DSM_TAG", "page_flow_a", 1);
     if (dsm_init(conf_a, 0) != DSM_OK) {
         if (window_taken_by_other(port_min, port_max)) {
             result = SCENARIO_CONFLICT;

@@ -22,7 +22,7 @@
  * Modo cliente del nucleo DSM.
  *
  * El hijo corre como nodo completo y aporta la memoria del cluster; el padre se
- * une despues con DSM_NODE_MODE=client y el mismo archivo de configuracion. El
+ * une despues con DSM_MODE=client y el mismo archivo de configuracion. El
  * rol es una propiedad del proceso, no del archivo, de modo que el cliente
  * ignora el NODE_MEM configurado: no reserva respaldo, no publica paginas y no
  * proyecta vnodes.
@@ -321,8 +321,8 @@ static void run_child(const char *conf, int status_fd, int cmd_fd)
         _exit(ST_COMMAND_FAIL);
     }
 
-    setenv("DSM_NODE_MODE", "node", 1);
-    setenv("DSM_NODE_TAG", "client_mode_node", 1);
+    setenv("DSM_MODE", "node", 1);
+    setenv("DSM_TAG", "client_mode_node", 1);
 
     if (dsm_init(conf, 0) != DSM_OK) {
         child_report(status_fd, ST_INIT_FAIL, 0, 0);
@@ -568,8 +568,8 @@ static int run_scenario(uint16_t port_min, uint16_t port_max)
     }
 
     /* Ahora el mismo proceso, con el mismo archivo, se une como cliente. */
-    setenv("DSM_NODE_MODE", "client", 1);
-    setenv("DSM_NODE_TAG", "client_mode_client", 1);
+    setenv("DSM_MODE", "client", 1);
+    setenv("DSM_TAG", "client_mode_client", 1);
 
     if (dsm_init(conf, 0) != DSM_OK) {
         if (window_taken_by_other(port_min, port_max)) {
@@ -675,7 +675,7 @@ cleanup:
     if (conf[0]) unlink(conf);
     if (log_child[0]) unlink(log_child);
 
-    unsetenv("DSM_NODE_MODE");
+    unsetenv("DSM_MODE");
 
     if (result == SCENARIO_CONFLICT) return SCENARIO_CONFLICT;
     return ok ? SCENARIO_OK : SCENARIO_FAIL;

@@ -26,15 +26,15 @@ make release
 Arranca dos nodos en terminales distintas:
 
 ```sh
-DSM_NODE_TAG=n1 ./build/bin/release/dsm dsm.conf   # terminal 1
-DSM_NODE_TAG=n2 ./build/bin/release/dsm dsm.conf   # terminal 2
+DSM_TAG=n1 ./build/bin/release/dsm dsm.conf   # terminal 1
+DSM_TAG=n2 ./build/bin/release/dsm dsm.conf   # terminal 2
 ```
 
 Cada nodo anuncia su nombre, IP, puerto TCP y rol por UDP en el grupo multicast
 `239.255.42.99:27699`, con broadcast como respaldo. El primero asume la ranura 0 y el
 segundo lo descubre, hace `JOIN` por TCP y se une. Cada nodo toma el primer puerto libre
 del bloque 27600–27699. No hay lista de equipos: basta el mismo `dsm.conf` en cada PC y
-un `DSM_NODE_TAG` distinto por proceso.
+un `DSM_TAG` distinto por proceso.
 
 ### Configuración por PC
 
@@ -53,11 +53,11 @@ memoria. El número de páginas de datos por franja se deriva de la membresía,
 
 Un proceso puede unirse al clúster de dos formas. Un **nodo** aporta memoria física y puede
 ser custodio de páginas; un **cliente** usa la memoria del clúster sin aportar ninguna y
-nunca es custodio. El rol se elige con `DSM_NODE_MODE`:
+nunca es custodio. El rol se elige con `DSM_MODE`:
 
 ```sh
-DSM_NODE_MODE=node   ./build/bin/release/dsm dsm.conf     # nodo (por defecto)
-DSM_NODE_MODE=client ./build/bin/release/filtro_video ...  # cliente
+DSM_MODE=node   ./build/bin/release/dsm dsm.conf     # nodo (por defecto)
+DSM_MODE=client ./build/bin/release/filtro_video ...  # cliente
 ```
 
 Las aplicaciones de carga (`filtro_video`, `juego_vida`, `matmul`) se ejecutan siempre como
@@ -146,7 +146,7 @@ celda contra el que se ejecutó sobre DSM.
 
 # Paridad: tres nodos que custodian y un productor cliente
 ./build/bin/release/demo raid hold dsm.conf
-DSM_NODE_MODE=client ./build/bin/release/demo raid produce dsm.conf 24 3
+DSM_MODE=client ./build/bin/release/demo raid produce dsm.conf 24 3
 ```
 
 Los roles `dist coord`, `dist worker`, `raid hold` y `msi a`/`msi b` leen órdenes por la

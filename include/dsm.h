@@ -53,7 +53,7 @@ extern "C" {
  * MSI y la memoria virtual (vista mapeada en la dirección base configurada
  * más un alias de lectura/escritura sobre el mismo memfd), instala el
  * manejador de SIGSEGV, arranca los hilos de red, workers y despachadores, y
- * ejecuta el descubrimiento y la unión al clúster. DSM_NODE_MODE=client
+ * ejecuta el descubrimiento y la unión al clúster. DSM_MODE=client
  * permite usar la vista sin aportar memoria; el valor predeterminado, node,
  * aporta NODE_MEM y puede custodiar páginas. Sin redundancia, un nodo que no
  * encuentra pares inicia el clúster en la ranura 0; un cliente necesita al

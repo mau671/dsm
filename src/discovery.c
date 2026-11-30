@@ -215,7 +215,7 @@ static uint32_t discovery_principal_iface(void)
  * máquina. El campo del cable tiene longitud fija y siempre termina en cero. */
 static void discovery_node_name(char out[32])
 {
-    const char *tag = getenv("DSM_NODE_TAG");
+    const char *tag = getenv("DSM_TAG");
     if (tag && tag[0] != '\0') {
         snprintf(out, 32, "%s", tag);
     } else if (gethostname(out, 32) != 0) {
@@ -582,7 +582,7 @@ void discovery_mcast_stop(dsm_ctx_t *ctx)
 
 int uuid_load_or_create(dsm_ctx_t *ctx, uint8_t out[16])
 {
-    const char *tag = getenv("DSM_NODE_TAG");
+    const char *tag = getenv("DSM_TAG");
 
     /*
      * Un cliente no representa una identidad estable del cluster: mientras no
@@ -931,7 +931,7 @@ static int discovery_walk(dsm_ctx_t *ctx, discovery_walk_t *walk)
             char own_uuid[37];
             uuid_to_str(w.origin_uuid, own_uuid);
             DSM_LOG_ERR("El par anunciado responde con el mismo UUID %s; "
-                        "cada nodo necesita un DSM_NODE_TAG distinto",
+                        "cada nodo necesita un DSM_TAG distinto",
                         own_uuid);
             return DSM_ERR_CONFIG;
         }

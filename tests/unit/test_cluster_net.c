@@ -102,7 +102,7 @@ static int test_cluster_discovery_and_join_two_nodes(void)
         read(pipe_sync[0], &sync_b, 1);
         close(pipe_sync[0]);
 
-        setenv("DSM_NODE_TAG", "p1_node_b", 1);
+        setenv("DSM_TAG", "p1_node_b", 1);
         dsm_status_t rc = dsm_init(CONF_NODE_B, 0);
         if (rc != DSM_OK) {
             int err[3] = { (int)rc, -1, -1 };
@@ -134,7 +134,7 @@ static int test_cluster_discovery_and_join_two_nodes(void)
     close(pipe_b_status[1]);
     close(pipe_b_cmd[0]);
 
-    setenv("DSM_NODE_TAG", "p1_node_a", 1);
+    setenv("DSM_TAG", "p1_node_a", 1);
     dsm_status_t st = dsm_init(CONF_NODE_A, 0);
     CHECK(st == DSM_OK);
 
@@ -241,7 +241,7 @@ static int test_cluster_heartbeat_and_timeout_degradation(void)
         read(pipe_sync[0], &sync_b, 1);
         close(pipe_sync[0]);
 
-        setenv("DSM_NODE_TAG", "p2_node_b", 1);
+        setenv("DSM_TAG", "p2_node_b", 1);
         dsm_status_t rc = dsm_init(CONF_NODE_B, 0);
         if (rc != DSM_OK) {
             int err[2] = { (int)rc, -1 };
@@ -271,7 +271,7 @@ static int test_cluster_heartbeat_and_timeout_degradation(void)
     close(pipe_b_status[1]);
     close(pipe_b_cmd[0]);
 
-    setenv("DSM_NODE_TAG", "p2_node_a", 1);
+    setenv("DSM_TAG", "p2_node_a", 1);
     dsm_status_t st = dsm_init(CONF_NODE_A, 0);
     CHECK(st == DSM_OK);
 
@@ -401,7 +401,7 @@ static int test_cluster_orderly_leave(void)
         read(pipe_sync[0], &sync_b, 1);
         close(pipe_sync[0]);
 
-        setenv("DSM_NODE_TAG", "p3_node_b", 1);
+        setenv("DSM_TAG", "p3_node_b", 1);
         dsm_status_t rc = dsm_init(CONF_NODE_B, 0);
         if (rc != DSM_OK) {
             int err[2] = { (int)rc, -1 };
@@ -432,7 +432,7 @@ static int test_cluster_orderly_leave(void)
     close(pipe_b_status[1]);
     close(pipe_b_cmd[0]);
 
-    setenv("DSM_NODE_TAG", "p3_node_a", 1);
+    setenv("DSM_TAG", "p3_node_a", 1);
     dsm_status_t st = dsm_init(CONF_NODE_A, 0);
     CHECK(st == DSM_OK);
 
@@ -501,7 +501,7 @@ static int test_cluster_api_lifecycle_and_reject(void)
     write_node_conf(CONF_NODE_A, 27600, 27699, 200, 1500);
     clean_uuid_files("p4_node");
 
-    setenv("DSM_NODE_TAG", "p4_node_a", 1);
+    setenv("DSM_TAG", "p4_node_a", 1);
     dsm_status_t st = dsm_init(CONF_NODE_A, 0);
     REQUIRE(st == DSM_OK);
 

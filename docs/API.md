@@ -12,7 +12,7 @@ información corresponde al código actual de `src/`.
   valores negativos son errores.
 - `dsm_strerror(st)` traduce cualquier código a texto.
 - Cuando una función devuelve error no escribe en sus parámetros de salida.
-- El rol del proceso se elige con la variable de entorno `DSM_NODE_MODE`, no con
+- El rol del proceso se elige con la variable de entorno `DSM_MODE`, no con
   `dsm.conf`: `node` (por defecto) aporta memoria al clúster y puede ser
   custodio de páginas, mientras que `client` usa la memoria del clúster sin
   aportar ninguna y nunca es custodio. Un cliente no cuenta en
@@ -330,7 +330,7 @@ La aplicación se ejecuta como cliente, así que necesita al menos un nodo en ma
 
 ```sh
 make release
-DSM_NODE_TAG=n1 ./build/bin/release/dsm dsm.conf   # terminal 1
+DSM_TAG=n1 ./build/bin/release/dsm dsm.conf   # terminal 1
 
 ./build/bin/release/matmul 256 --conf dsm.conf --hilos 4
 ./build/bin/release/matmul 64 --hilos 8

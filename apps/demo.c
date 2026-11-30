@@ -510,11 +510,11 @@ int main(int argc, char **argv)
 
     if (argc >= 4 && strcmp(argv[1], "dist") == 0) {
         if (strcmp(argv[2], "coord") == 0 && argc == 4) {
-            setenv("DSM_NODE_TAG", "dist_coord", 0);
+            setenv("DSM_TAG", "dist_coord", 0);
             return dist_run_coordinator(argv[3]);
         }
         if (strcmp(argv[2], "worker") == 0 && argc == 4) {
-            setenv("DSM_NODE_TAG", "dist_worker", 0);
+            setenv("DSM_TAG", "dist_worker", 0);
             return dist_run_worker(argv[3]);
         }
     }
@@ -523,7 +523,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[2], "hold") == 0 && argc == 4) {
             char tag[64];
             snprintf(tag, sizeof(tag), "raid_hold_%ld", (long)getpid());
-            setenv("DSM_NODE_TAG", tag, 0);
+            setenv("DSM_TAG", tag, 0);
             return raid_run_hold(argv[3]);
         }
         if (strcmp(argv[2], "produce") == 0 && argc == 6) {
@@ -536,7 +536,7 @@ int main(int argc, char **argv)
             }
             char tag[64];
             snprintf(tag, sizeof(tag), "raid_producer_%ld", (long)getpid());
-            setenv("DSM_NODE_TAG", tag, 0);
+            setenv("DSM_TAG", tag, 0);
             return raid_run_producer(argv[3], pages, members);
         }
     }
@@ -545,12 +545,12 @@ int main(int argc, char **argv)
         char tag[64];
         if (strcmp(argv[2], "a") == 0 && argc == 4) {
             snprintf(tag, sizeof(tag), "msi_a_%ld", (long)getpid());
-            setenv("DSM_NODE_TAG", tag, 1);
+            setenv("DSM_TAG", tag, 1);
             return msi_run_a(argv[3]);
         }
         if (strcmp(argv[2], "b") == 0 && argc == 5) {
             snprintf(tag, sizeof(tag), "msi_b_%ld", (long)getpid());
-            setenv("DSM_NODE_TAG", tag, 1);
+            setenv("DSM_TAG", tag, 1);
             return msi_run_b(argv[3], argv[4]);
         }
     }

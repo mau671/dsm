@@ -350,7 +350,7 @@ int uuid_load_or_create_file(uint32_t cluster_id, const char *tag, uint8_t out[1
     }
     hostname[sizeof(hostname) - 1] = '\0';
 
-    const char *tag_env = getenv("DSM_NODE_TAG");
+    const char *tag_env = getenv("DSM_TAG");
     if (tag_env && tag_env[0] != '\0') {
         tag = tag_env;
     } else if (!tag || tag[0] == '\0') {

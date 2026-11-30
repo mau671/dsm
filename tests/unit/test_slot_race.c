@@ -232,7 +232,7 @@ static void run_child(const char *conf, const char *tag, int barrier_fd,
         _exit(2);
     }
 
-    setenv("DSM_NODE_TAG", tag, 1);
+    setenv("DSM_TAG", tag, 1);
 
     child_result_t res = { .rc = DSM_ERR_MEM, .slot = DSM_SLOT_NONE, .count = 0 };
     res.rc = (int32_t)dsm_init(conf, 0);

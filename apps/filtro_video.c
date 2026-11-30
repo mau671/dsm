@@ -327,7 +327,7 @@ static int procesar(const char *conf, const char *ruta_entrada,
 
     /* La aplicacion es un cliente del cluster: usa la memoria distribuida sin
      * aportar ninguna, de modo que ejecutarla no agrega un nodo. */
-    setenv("DSM_NODE_MODE", "client", 1);
+    setenv("DSM_MODE", "client", 1);
 
     dsm_status_t st = dsm_init(conf, 0);
     if (st != DSM_OK) {

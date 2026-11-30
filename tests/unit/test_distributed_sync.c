@@ -365,7 +365,7 @@ static void run_child(const char *conf_b, int status_fd, int cmd_fd)
         _exit(CH_COMMAND_FAIL);
     }
 
-    setenv("DSM_NODE_TAG", "sync_b", 1);
+    setenv("DSM_TAG", "sync_b", 1);
     if (dsm_init(conf_b, 0) != DSM_OK) {
         child_report(status_fd, CH_INIT_FAIL, DSM_ERR_NOT_INIT, 0);
         _exit(CH_INIT_FAIL);
@@ -610,7 +610,7 @@ static int start_cluster(uint16_t port_min, uint16_t port_max,
     link->cmd_fd    = command[1];
     link->status_fd = status[0];
 
-    setenv("DSM_NODE_TAG", "sync_a", 1);
+    setenv("DSM_TAG", "sync_a", 1);
     if (dsm_init(conf_a, 0) != DSM_OK) {
         /* El descubrimiento aborta con DSM_ERR_CONFIG al toparse con un nodo
          * de otro cluster y con DSM_ERR_NET si el tramo se ocupo entre la
@@ -1022,7 +1022,7 @@ static int test_two_threads_contend(void)
     int fails = 0;
     uint32_t cursor = TEST_PORT_BLOCK_MAX + 1;
 
-    setenv("DSM_NODE_TAG", "sync_local", 1);
+    setenv("DSM_TAG", "sync_local", 1);
     if (!start_solo(conf, sizeof(conf), &cursor)) {
         printf("   el nodo unico no pudo arrancar en el bloque de puertos\n");
         return -1;
@@ -1119,7 +1119,7 @@ static int test_unlock_requires_owner(void)
     char conf[64] = "";
     uint32_t cursor = TEST_PORT_BLOCK_MAX + 1;
 
-    setenv("DSM_NODE_TAG", "sync_owner", 1);
+    setenv("DSM_TAG", "sync_owner", 1);
     if (!start_solo(conf, sizeof(conf), &cursor)) {
         printf("   el nodo unico no pudo arrancar en el bloque de puertos\n");
         return -1;

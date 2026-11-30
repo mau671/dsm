@@ -239,7 +239,7 @@ int main(int argc, char **argv)
 
     /* Las aplicaciones se unen como clientes: usan la memoria del clúster sin
      * aportar nodos ni custodiar páginas. */
-    setenv("DSM_NODE_MODE", "client", 1);
+    setenv("DSM_MODE", "client", 1);
 
     dsm_status_t st = dsm_init(conf, 0);
     if (st != DSM_OK) {

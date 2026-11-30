@@ -433,7 +433,7 @@ static void run_child(const char *conf_b, int status_fd, int cmd_fd)
         _exit(B_COMMAND_FAIL);
     }
 
-    setenv("DSM_NODE_TAG", "home_migration_b", 1);
+    setenv("DSM_TAG", "home_migration_b", 1);
     if (dsm_init(conf_b, 0) != DSM_OK) {
         child_report(status_fd, B_INIT_FAIL, b_reason(B_INIT_FAIL));
         _exit(B_INIT_FAIL);
@@ -617,7 +617,7 @@ static int run_scenario(uint16_t port_min, uint16_t port_max)
 
     /* A arranca solo y escribe el bloque completo: todas las páginas quedan con
      * home A. */
-    setenv("DSM_NODE_TAG", "home_migration_a", 1);
+    setenv("DSM_TAG", "home_migration_a", 1);
     if (dsm_init(conf_a, 0) != DSM_OK) {
         /* Un nodo ajeno dentro del tramo aborta el descubrimiento con
          * DSM_ERR_CONFIG o deja el puerto ocupado: se reintenta con otro tramo. */
