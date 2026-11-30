@@ -1081,7 +1081,10 @@ static int discovery_send_join_all(dsm_ctx_t *ctx, const discovery_walk_t *walk,
                                              ctx->cfg.discovery_timeout_ms);
         if (read_rc == DSM_OK) {
             msg_header_t rx_hdr;
-            if (dsm_wire_unpack(rx_hdr_buf, &rx_hdr) == DSM_OK) {
+            if (dsm_wire_unpack(rx_hdr_buf, &rx_hdr) == DSM_OK &&
+                rx_hdr.payload_len == 0 &&
+                dsm_wire_validate(&rx_hdr, rx_hdr_buf, NULL,
+                                  ctx->cfg.cluster_id) == DSM_OK) {
                 if (rx_hdr.type == MSG_NACK) {
                     if (*status == DSM_ST_OK) {
                         *status = rx_hdr.status;
@@ -1428,11 +1431,10 @@ static int discovery_resolve_slots(dsm_ctx_t *ctx, uint32_t *peers_out)
                 *peers_out = walk.peers;
                 return DSM_OK;
             }
-            if (status == DSM_ST_BUSY) {
-                /* El titular de la ranura aun no confirmo su reparto y la cede
-                 * en su propia vuelta; se le da tiempo a completarla. La
-                 * espera termina antes si su JOIN o cualquier cambio de
-                 * membresía avisa del progreso. */
+            if (status == DSM_ST_OK || status == DSM_ST_BUSY) {
+                /* Un fallo transitorio de red o un titular provisional que va a
+                 * ceder su ranura se resuelven esperando un paso de progreso y
+                 * reintentando sin descartar la ranura propia. */
                 uint64_t mark = membership_progress_mark(&ctx->memb);
                 membership_progress_wait(&ctx->memb, mark,
                                          mono_ms() + DISCOVERY_SETTLE_STEP_MS);
@@ -1442,7 +1444,7 @@ static int discovery_resolve_slots(dsm_ctx_t *ctx, uint32_t *peers_out)
                 DSM_LOG_ERR("El clúster no tiene ranuras libres");
                 return DSM_ERR_NO_SPACE;
             }
-            if (status != DSM_ST_OK && status != DSM_ST_SLOT_TAKEN) {
+            if (status != DSM_ST_SLOT_TAKEN) {
                 DSM_LOG_ERR("Rechazo inesperado al solicitar la ranura %u: %u",
                             self, status);
                 return DSM_ERR_PROTO;
@@ -2099,12 +2101,14 @@ uint32_t membership_alive_count(dsm_ctx_t *ctx)
  */
 void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
 {
+    uint64_t now = mono_ms();
     pthread_rwlock_wrlock(&m->rw);
 
     for (uint32_t i = 0; i < w->count; i++) {
         const membership_wire_t *wire = &w->members[i];
         uint32_t s = wire->slot;
         if (s >= MAX_NODES) continue;
+        if (wire->state == DSM_NODE_DEAD) continue;
         if (memcmp(wire->uuid, m->self_uuid, 16) == 0) continue;
         if (s == m->self_slot) {
             /* Una ranura propia provisional puede estar ocupada de hecho por
@@ -2114,6 +2118,25 @@ void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
              * toca. */
             if (!atomic_load(&m->claim_pending) ||
                 memcmp(m->self_uuid, wire->uuid, 16) < 0) {
+                continue;
+            }
+        }
+
+        bool present = (m->present[s / 8] & (1u << (s % 8))) != 0;
+        if (present && memcmp(m->nodes[s].uuid, wire->uuid, 16) != 0) {
+            if (memcmp(m->nodes[s].uuid, wire->uuid, 16) < 0) {
+                continue; /* la ranura pertenece al nodo de UUID menor */
+            }
+        }
+        if (!present) {
+            /* Una ranura en cuarentena tras su baja o ya dictaminada DEAD para
+             * la misma identidad no se reincorpora desde un WELCOME atrasado. */
+            if (m->reusable_after_ms[s] > now) {
+                continue;
+            }
+            if (m->nodes[s].state == DSM_NODE_DEAD &&
+                memcmp(m->nodes[s].uuid, wire->uuid, 16) == 0 &&
+                wire->incarnation <= m->nodes[s].incarnation) {
                 continue;
             }
         }
@@ -2129,14 +2152,9 @@ void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
             membership_forget_heartbeat(&m->nodes[other]);
         }
 
-        bool present = (m->present[s / 8] & (1u << (s % 8))) != 0;
-        if (present && memcmp(m->nodes[s].uuid, wire->uuid, 16) != 0) {
-            if (memcmp(m->nodes[s].uuid, wire->uuid, 16) < 0) {
-                continue; /* la ranura pertenece al nodo de UUID menor */
-            }
-        }
-
         node_info_t *ni = &m->nodes[s];
+        bool same_occupant = present &&
+                             (memcmp(ni->uuid, wire->uuid, 16) == 0);
         uint32_t previous_ip = present ? ni->ip : 0;
         memcpy(ni->uuid, wire->uuid, 16);
         ni->slot        = s;
@@ -2145,19 +2163,26 @@ void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
         ni->ip          = (!present || ip_replaceable(previous_ip, wire->ip))
                               ? wire->ip
                               : previous_ip;
-        ni->port        = wire->port;
-        ni->state       = wire->state;
+        if (wire->port != 0 || !same_occupant) {
+            ni->port    = wire->port;
+        }
         ni->incarnation = wire->incarnation;
         ni->mem_pages   = wire->mem_pages;
-        ni->free_pages  = wire->mem_pages;
         /* El rol no viaja en el cable: un nodo que publica cero páginas es un
          * cliente, que usa la memoria del cluster pero no la aporta. */
         ni->is_client   = (wire->mem_pages == 0) ? 1u : 0u;
-        ni->last_hb_ms  = mono_ms();
-        ni->joined_ms   = ni->last_hb_ms;
-        ni->missed_hb   = 0;
-        ni->hb_miss_mark = 0;
-        ni->hb_seen     = 0;
+        if (!same_occupant) {
+            /* Para una ranura ya conocida, la vitalidad local y sus páginas
+             * libres provienen de los latidos observados y no se reinician. */
+            ni->state        = wire->state;
+            ni->free_pages   = wire->mem_pages;
+            ni->last_hb_ms   = now;
+            ni->joined_ms    = now;
+            ni->missed_hb    = 0;
+            ni->hb_miss_mark = 0;
+            ni->hb_seen      = 0;
+            m->reusable_after_ms[s] = 0;
+        }
 
         m->present[s / 8] |= (uint8_t)(1u << (s % 8));
     }
@@ -2245,8 +2270,13 @@ void membership_on_welcome(dsm_ctx_t *ctx, const dsm_msg_t *m)
         return;
     }
 
-    membership_merge_wire(&ctx->memb, &w);
     uint64_t epoch = atomic_load(&ctx->memb.epoch);
+    if (w.epoch < epoch) {
+        return;
+    }
+
+    membership_merge_wire(&ctx->memb, &w);
+    epoch = atomic_load(&ctx->memb.epoch);
     if (w.epoch > epoch) {
         atomic_store(&ctx->memb.epoch, w.epoch);
     }
@@ -2301,6 +2331,14 @@ void membership_on_heartbeat(dsm_ctx_t *ctx, const dsm_msg_t *m)
     pthread_rwlock_wrlock(&ctx->memb.rw);
     if (membership_slot_present(ctx, s)) {
         node_info_t *ni = &ctx->memb.nodes[s];
+        /* Un latido con identidad explícita que no coincide con el ocupante de
+         * la ranura pertenece a un par distinto o rezagado y no debe refrescar
+         * la vitalidad ni sobrescribir las páginas libres del titular. */
+        if (m->payload && m->hdr.payload_len >= DSM_HEARTBEAT_ID_WIRE_LEN &&
+            (!have_ident || memcmp(ni->uuid, ident.uuid, 16) != 0)) {
+            pthread_rwlock_unlock(&ctx->memb.rw);
+            return;
+        }
         ni->last_hb_ms = mono_ms();
         ni->missed_hb  = 0;
         ni->hb_miss_mark = 0;
@@ -2359,6 +2397,7 @@ void membership_on_heartbeat(dsm_ctx_t *ctx, const dsm_msg_t *m)
         ni->missed_hb   = 0;
         ni->hb_miss_mark = 0;
         ni->hb_seen     = 1;
+        ctx->memb.reusable_after_ms[s] = 0;
         ctx->memb.present[s / 8] |= (uint8_t)(1u << (s % 8));
         learned = true;
     }
@@ -2483,6 +2522,7 @@ void membership_on_join_fd(dsm_ctx_t *ctx, const dsm_msg_t *m, int cfd)
     ni->missed_hb   = 0;
     ni->hb_miss_mark = 0;
     ni->hb_seen     = 0;
+    ctx->memb.reusable_after_ms[s] = 0;
     ctx->memb.present[s / 8] |= (uint8_t)(1u << (s % 8));
 
     if (m->hdr.epoch >= ctx->memb.epoch) {
@@ -2605,6 +2645,11 @@ void membership_on_node_down(dsm_ctx_t *ctx, const dsm_msg_t *m)
         ctx->memb.present[s / 8] &= (uint8_t)~(1u << (s % 8));
         ctx->memb.reusable_after_ms[s] = mono_ms() + ctx->cfg.reconnect_max_ms;
         membership_forget_heartbeat(&ctx->memb.nodes[s]);
+        if (m->hdr.epoch > ctx->memb.epoch) {
+            ctx->memb.epoch = m->hdr.epoch;
+        } else {
+            ctx->memb.epoch++;
+        }
         changed = true;
         DSM_LOG_WARN("Aviso de caída procesado para el nodo en la ranura %u", s);
     }
@@ -2630,6 +2675,11 @@ void membership_on_leave(dsm_ctx_t *ctx, const dsm_msg_t *m)
         ctx->memb.present[s / 8] &= (uint8_t)~(1u << (s % 8));
         ctx->memb.reusable_after_ms[s] = mono_ms() + ctx->cfg.reconnect_max_ms;
         membership_forget_heartbeat(&ctx->memb.nodes[s]);
+        if (m->hdr.epoch >= ctx->memb.epoch) {
+            ctx->memb.epoch = m->hdr.epoch + 1;
+        } else {
+            ctx->memb.epoch++;
+        }
         changed = true;
         DSM_LOG_INFO("Salida ordenada del nodo en la ranura %u", s);
     }
@@ -3165,7 +3215,10 @@ void membership_evaluate(dsm_ctx_t *ctx, uint64_t now_ms)
             if (grace < DISCOVERY_JOIN_GRACE_MS) {
                 grace = DISCOVERY_JOIN_GRACE_MS;
             }
-            if (now_ms >= ni->joined_ms && now_ms - ni->joined_ms < grace) {
+            /* Un JOIN o latido concurrente puede fijar joined_ms > now_ms tras
+             * capturar la hora en el hilo de latidos: en ese caso no vencio el
+             * plazo de gracia. */
+            if (now_ms < ni->joined_ms || now_ms - ni->joined_ms < grace) {
                 continue;
             }
             ni->state = DSM_NODE_DEAD;
@@ -3180,7 +3233,7 @@ void membership_evaluate(dsm_ctx_t *ctx, uint64_t now_ms)
             continue;
         }
 
-        uint64_t elapsed = now_ms - ni->last_hb_ms;
+        uint64_t elapsed = (now_ms > ni->last_hb_ms) ? (now_ms - ni->last_hb_ms) : 0;
         uint32_t missed = (uint32_t)(elapsed / ctx->cfg.hb_interval_ms);
         ni->missed_hb = (uint8_t)(missed > 255 ? 255 : missed);
 
@@ -3213,6 +3266,10 @@ void membership_evaluate(dsm_ctx_t *ctx, uint64_t now_ms)
                          "perdidos", s, lost);
         }
     }
+    if (dead_count > 0) {
+        m->epoch++;
+    }
+    uint64_t epoch = atomic_load(&m->epoch);
     pthread_rwlock_unlock(&m->rw);
 
     if (dead_count > 0) {
@@ -3235,6 +3292,7 @@ void membership_evaluate(dsm_ctx_t *ctx, uint64_t now_ms)
         hdr.cluster_id    = ctx->cfg.cluster_id;
         hdr.proto_version = DSM_PROTO_VERSION;
         hdr.type          = MSG_NODE_DOWN;
+        hdr.epoch         = epoch;
         hdr.src_slot      = m->self_slot;
         hdr.page_id       = dead_slots[d];
 

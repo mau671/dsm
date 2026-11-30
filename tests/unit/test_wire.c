@@ -809,7 +809,11 @@ static int test_message_classification(void)
     CHECK(dsm_msg_is_response(MSG_JOIN_ACK) == true);
     CHECK(dsm_msg_is_response(MSG_PAGE_DATA) == true);
     CHECK(dsm_msg_is_response(MSG_GRANT) == true);
+    CHECK(dsm_msg_is_response(MSG_PARITY_ACK) == true);
+    CHECK(dsm_msg_is_response(MSG_STRIPE_PUT_ACK) == true);
+    CHECK(dsm_msg_is_response(MSG_STRIPE_DATA) == true);
     CHECK(dsm_msg_is_response(MSG_NACK) == true);
+    CHECK(dsm_msg_is_response(MSG_DIR_DONE) == false);
     CHECK(dsm_msg_is_response(MSG_HELLO) == false);
     CHECK(dsm_msg_is_response(MSG_JOIN) == false);
     CHECK(dsm_msg_is_response(MSG_PAGE_REQUEST) == false);

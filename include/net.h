@@ -35,6 +35,7 @@ typedef struct dsm_pending {
     sem_t               sem;
     uint16_t            status;
     uint8_t             completed;
+    uint8_t             req_flags;
     uint8_t            *rx_payload;
     uint32_t            rx_len;
     uint32_t            rx_capacity;
@@ -44,15 +45,25 @@ typedef struct dsm_pending {
     struct dsm_pending *next;
 } pending_req_t;
 
+struct dsm_query_item;
+
 typedef struct dsm_net {
-    int              listen_fd;
-    uint16_t         listen_port;
-    dsm_peer_t       peers[MAX_NODES];
-    dsm_inbound_t    inbound[MAX_NODES];
-    pthread_mutex_t  pending_mu;
-    pending_req_t   *pending[1024];
-    pthread_t        listener;
-    atomic_uint_fast64_t req_counter;
+    int                    listen_fd;
+    uint16_t               listen_port;
+    dsm_peer_t             peers[MAX_NODES];
+    dsm_inbound_t          inbound[MAX_NODES];
+    pthread_mutex_t        pending_mu;
+    pending_req_t         *pending[1024];
+    pthread_t              listener;
+    atomic_uint_fast64_t   req_counter;
+    pthread_mutex_t        query_mu;
+    pthread_cond_t         query_cv;
+    struct dsm_query_item *query_head;
+    struct dsm_query_item *query_tail;
+    size_t                 query_len;
+    pthread_t              query_thread;
+    bool                   query_stopping;
+    bool                   query_started;
 } dsm_net_t;
 
 struct dsm_ctx;

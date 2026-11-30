@@ -45,11 +45,47 @@ static uint32_t socket_endpoint_ip(int fd, bool peer)
     return sa.sin_addr.s_addr;
 }
 
+typedef struct dsm_query_item {
+    dsm_msg_t              msg;
+    uint8_t               *owned;
+    int                    cfd;
+    struct dsm_query_item *next;
+} dsm_query_item_t;
+
+static void query_queue_drain(dsm_net_t *n)
+{
+    dsm_query_item_t *it = n->query_head;
+    while (it) {
+        dsm_query_item_t *next = it->next;
+        fd_close_quiet(&it->cfd);
+        free(it->owned);
+        free(it);
+        it = next;
+    }
+    n->query_head = NULL;
+    n->query_tail = NULL;
+    n->query_len  = 0;
+}
+
 int net_init(dsm_ctx_t *ctx)
 {
     dsm_net_t *n = &ctx->net;
     n->listen_fd = -1;
+    n->query_head = NULL;
+    n->query_tail = NULL;
+    n->query_len = 0;
+    n->query_stopping = false;
+    n->query_started = false;
     if (pthread_mutex_init(&n->pending_mu, NULL) != 0) {
+        return DSM_ERR_MEM;
+    }
+    if (pthread_mutex_init(&n->query_mu, NULL) != 0) {
+        pthread_mutex_destroy(&n->pending_mu);
+        return DSM_ERR_MEM;
+    }
+    if (pthread_cond_init(&n->query_cv, NULL) != 0) {
+        pthread_mutex_destroy(&n->query_mu);
+        pthread_mutex_destroy(&n->pending_mu);
         return DSM_ERR_MEM;
     }
 
@@ -58,6 +94,8 @@ int net_init(dsm_ctx_t *ctx)
         n->peers[i].out_fd = -1;
         if (pthread_mutex_init(&n->peers[i].send_mu, NULL) != 0) {
             /* Solo los mutex ya creados pueden destruirse. */
+            pthread_cond_destroy(&n->query_cv);
+            pthread_mutex_destroy(&n->query_mu);
             pthread_mutex_destroy(&n->pending_mu);
             for (uint32_t j = 0; j < i; j++) {
                 pthread_mutex_destroy(&n->peers[j].send_mu);
@@ -110,9 +148,21 @@ static void pending_remove(dsm_ctx_t *ctx, pending_req_t *pending)
 static int pending_complete(dsm_ctx_t *ctx, const msg_header_t *hdr,
                             const uint8_t *payload)
 {
+    pthread_mutex_lock(&ctx->net.pending_mu);
+    pending_req_t *pending = pending_find_locked(ctx, hdr->req_id, NULL);
+    if (!pending) {
+        pthread_mutex_unlock(&ctx->net.pending_mu);
+        return DSM_ERR_NOT_FOUND;
+    }
+    bool is_probe = ((pending->req_flags | hdr->flags) & DSM_FLAG_PROBE) != 0;
+    pthread_mutex_unlock(&ctx->net.pending_mu);
+
     /* Una respuesta de pagina repetida o antigua no despierta al emisor: el
-     * listener la descarta sin tocar la tabla de paginas. */
-    if ((hdr->type == MSG_PAGE_DATA || hdr->type == MSG_GRANT) &&
+     * listener la descarta sin tocar la tabla de paginas. Las sondas de
+     * recuperacion buscan copias vivas tras un cambio de home y no se comparan
+     * contra tseq_seen local. */
+    if (!is_probe &&
+        (hdr->type == MSG_PAGE_DATA || hdr->type == MSG_GRANT) &&
         msi_tseq_stale(ctx, hdr->page_id, hdr->tseq)) {
         return DSM_ERR_NOT_FOUND;
     }
@@ -121,7 +171,7 @@ static int pending_complete(dsm_ctx_t *ctx, const msg_header_t *hdr,
     }
 
     pthread_mutex_lock(&ctx->net.pending_mu);
-    pending_req_t *pending = pending_find_locked(ctx, hdr->req_id, NULL);
+    pending = pending_find_locked(ctx, hdr->req_id, NULL);
     if (!pending) {
         pthread_mutex_unlock(&ctx->net.pending_mu);
         return DSM_ERR_NOT_FOUND;
@@ -179,7 +229,81 @@ void net_destroy(dsm_ctx_t *ctx)
             fd_close_quiet(&n->inbound[i].fd);
         }
     }
+    query_queue_drain(n);
+    pthread_cond_destroy(&n->query_cv);
+    pthread_mutex_destroy(&n->query_mu);
     pthread_mutex_destroy(&n->pending_mu);
+}
+
+static bool query_req_is_blocking(const msg_header_t *hdr,
+                                  const uint8_t *payload)
+{
+    if (!payload || hdr->payload_len < DSM_QUERY_REQ_LEN) {
+        return false;
+    }
+    query_req_t q;
+    dsm_unpack_query_req(payload, &q);
+    return (q.kind == DSM_QUERY_DIR || q.kind == DSM_QUERY_HTML);
+}
+
+static int query_enqueue(dsm_ctx_t *ctx, const dsm_msg_t *m, uint8_t *owned,
+                         int cfd)
+{
+    dsm_net_t *n = &ctx->net;
+    pthread_mutex_lock(&n->query_mu);
+    if (n->query_stopping || n->query_len >= 64u) {
+        pthread_mutex_unlock(&n->query_mu);
+        return DSM_ERR_AGAIN;
+    }
+    dsm_query_item_t *item = malloc(sizeof(*item));
+    if (!item) {
+        pthread_mutex_unlock(&n->query_mu);
+        return DSM_ERR_MEM;
+    }
+    item->msg   = *m;
+    item->owned = owned;
+    item->cfd   = cfd;
+    item->next  = NULL;
+    if (n->query_tail) {
+        n->query_tail->next = item;
+    } else {
+        n->query_head = item;
+    }
+    n->query_tail = item;
+    n->query_len++;
+    pthread_cond_signal(&n->query_cv);
+    pthread_mutex_unlock(&n->query_mu);
+    return DSM_OK;
+}
+
+static void *query_thread_main(void *arg)
+{
+    dsm_ctx_t *ctx = (dsm_ctx_t *)arg;
+    dsm_net_t *n = &ctx->net;
+
+    for (;;) {
+        pthread_mutex_lock(&n->query_mu);
+        while (!n->query_head && !n->query_stopping) {
+            pthread_cond_wait(&n->query_cv, &n->query_mu);
+        }
+        if (n->query_stopping) {
+            pthread_mutex_unlock(&n->query_mu);
+            break;
+        }
+        dsm_query_item_t *item = n->query_head;
+        n->query_head = item->next;
+        if (!n->query_head) {
+            n->query_tail = NULL;
+        }
+        n->query_len--;
+        pthread_mutex_unlock(&n->query_mu);
+
+        membership_handle_query_fd(ctx, &item->msg, item->cfd);
+        fd_close_quiet(&item->cfd);
+        free(item->owned);
+        free(item);
+    }
+    return NULL;
 }
 
 static void *listener_thread_main(void *arg)
@@ -400,6 +524,33 @@ static void *listener_thread_main(void *arg)
                     fd_close_quiet(&cfd);
                     continue;
                 }
+                /* Las respuestas de paridad y reconstruccion completan esperas
+                 * en ctx->raid.pending; resolverlas aqui evita que los workers
+                 * bloqueados en raid_on_write esperen por su propio acuse. */
+                if (hdr.type == MSG_PARITY_ACK) {
+                    dsm_msg_t ack = { .hdr = hdr, .payload = payload };
+                    raid_on_parity_ack(ctx, &ack);
+                    free(payload);
+                    payload = NULL;
+                    fd_close_quiet(&cfd);
+                    continue;
+                }
+                if (hdr.type == MSG_STRIPE_DATA) {
+                    dsm_msg_t ack = { .hdr = hdr, .payload = payload };
+                    raid_on_stripe_data(ctx, &ack);
+                    free(payload);
+                    payload = NULL;
+                    fd_close_quiet(&cfd);
+                    continue;
+                }
+                if (hdr.type == MSG_STRIPE_PUT_ACK) {
+                    dsm_msg_t ack = { .hdr = hdr, .payload = payload };
+                    raid_on_stripe_put_ack(ctx, &ack);
+                    free(payload);
+                    payload = NULL;
+                    fd_close_quiet(&cfd);
+                    continue;
+                }
             }
             dsm_msg_t msg = { .hdr = hdr, .payload = payload };
             if (hdr.type == MSG_JOIN) {
@@ -415,8 +566,20 @@ static void *listener_thread_main(void *arg)
                  * listener para que el worker que espera la marca de agua no
                  * dependa de otro worker libre. */
                 dsm_alloc_on_sync_state(ctx, &msg);
+            } else if (hdr.type == MSG_DIR_DONE) {
+                raid_on_dir_done(ctx, &msg);
             } else if (hdr.type == MSG_QUERY_REQ) {
-                membership_handle_query_fd(ctx, &msg, cfd);
+                if (query_req_is_blocking(&hdr, payload)) {
+                    /* DSM_QUERY_DIR y DSM_QUERY_HTML consultan por TCP a los
+                     * pares: se atienden en un hilo propio para no bloquear
+                     * la recepcion de latidos ni respuestas RPC. */
+                    if (query_enqueue(ctx, &msg, payload, cfd) == DSM_OK) {
+                        payload = NULL;
+                        cfd = -1;
+                    }
+                } else {
+                    membership_handle_query_fd(ctx, &msg, cfd);
+                }
             } else {
                 int enqueue_rc = worker_enqueue(ctx, &msg, payload);
                 if (enqueue_rc == DSM_OK) {
@@ -437,15 +600,33 @@ static void *listener_thread_main(void *arg)
 
 int net_start_listener(dsm_ctx_t *ctx)
 {
-    if (listen(ctx->net.listen_fd, 128) != 0) {
+    dsm_net_t *n = &ctx->net;
+    if (listen(n->listen_fd, 128) != 0) {
         DSM_LOG_ERR("listen fallo: %s", strerror(errno));
         return DSM_ERR_NET;
     }
-    int rc = pthread_create(&ctx->net.listener, NULL, listener_thread_main, ctx);
+    pthread_mutex_lock(&n->query_mu);
+    n->query_stopping = false;
+    pthread_mutex_unlock(&n->query_mu);
+    int qrc = pthread_create(&n->query_thread, NULL, query_thread_main, ctx);
+    if (qrc != 0) {
+        DSM_LOG_ERR("No se pudo crear hilo de consultas de red: %s", strerror(qrc));
+        n->query_started = false;
+        return DSM_ERR_MEM;
+    }
+    n->query_started = true;
+    int rc = pthread_create(&n->listener, NULL, listener_thread_main, ctx);
     if (rc != 0) {
         /* pthread_create devuelve el codigo de error, no lo publica en errno. */
         DSM_LOG_ERR("No se pudo crear hilo listener de red: %s", strerror(rc));
-        ctx->net.listener = 0;
+        n->listener = 0;
+        pthread_mutex_lock(&n->query_mu);
+        n->query_stopping = true;
+        pthread_cond_broadcast(&n->query_cv);
+        pthread_mutex_unlock(&n->query_mu);
+        pthread_join(n->query_thread, NULL);
+        n->query_started = false;
+        query_queue_drain(n);
         return DSM_ERR_MEM;
     }
     return DSM_OK;
@@ -453,27 +634,43 @@ int net_start_listener(dsm_ctx_t *ctx)
 
 int net_stop_listener(dsm_ctx_t *ctx)
 {
+    dsm_net_t *n = &ctx->net;
     int rc = DSM_OK;
     /* shutdown() despierta poll()/accept() en el listener sin cerrar el fd ni
      * escribir ctx->net.listen_fd mientras listener_thread_main aun lo lee. */
-    if (ctx->net.listen_fd >= 0) {
-        shutdown(ctx->net.listen_fd, SHUT_RDWR);
+    if (n->listen_fd >= 0) {
+        shutdown(n->listen_fd, SHUT_RDWR);
     }
-    if (ctx->net.listener) {
-        int join_rc = pthread_join(ctx->net.listener, NULL);
+    if (n->listener) {
+        int join_rc = pthread_join(n->listener, NULL);
         if (join_rc != 0) {
             DSM_LOG_ERR("No se pudo unir el hilo listener: %s", strerror(join_rc));
             rc = DSM_ERR_NET;
         }
-        ctx->net.listener = 0;
+        n->listener = 0;
     }
-    if (ctx->net.listen_fd >= 0) {
-        if (close(ctx->net.listen_fd) != 0) {
+    if (n->listen_fd >= 0) {
+        if (close(n->listen_fd) != 0) {
             DSM_LOG_WARN("Cierre del socket de escucha fallo: %s", strerror(errno));
             rc = DSM_ERR_NET;
         }
-        ctx->net.listen_fd = -1;
+        n->listen_fd = -1;
     }
+    if (n->query_started) {
+        pthread_mutex_lock(&n->query_mu);
+        n->query_stopping = true;
+        pthread_cond_broadcast(&n->query_cv);
+        pthread_mutex_unlock(&n->query_mu);
+        int qjoin = pthread_join(n->query_thread, NULL);
+        if (qjoin != 0) {
+            DSM_LOG_ERR("No se pudo unir el hilo de consultas: %s", strerror(qjoin));
+            rc = DSM_ERR_NET;
+        }
+        n->query_started = false;
+    }
+    pthread_mutex_lock(&n->query_mu);
+    query_queue_drain(n);
+    pthread_mutex_unlock(&n->query_mu);
     return rc;
 }
 
@@ -721,6 +918,7 @@ static int net_rpc_attempt(dsm_ctx_t *ctx, uint32_t dst, uint16_t type,
     memset(&pending, 0, sizeof(pending));
     pending.req_id      = req_id ? req_id : dsm_net_next_req(ctx);
     pending.page_id     = page_id;
+    pending.req_flags   = flags;
     pending.rx_payload  = rx_payload;
     pending.rx_capacity = rx_capacity;
     pending.result      = DSM_ERR_TIMEOUT;

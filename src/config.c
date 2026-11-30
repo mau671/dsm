@@ -669,6 +669,28 @@ int config_validate(dsm_config_t *cfg)
         return DSM_ERR_CONFIG;
     }
 
+    /* Los plazos de red y descubrimiento alimentan poll/deadlines directamente;
+     * un valor de cero vence de inmediato antes de completar el intercambio. */
+    if (cfg->connect_timeout_ms == 0) {
+        DSM_LOG_ERR("CONNECT_TIMEOUT_MS debe ser mayor que cero");
+        return DSM_ERR_CONFIG;
+    }
+
+    if (cfg->discovery_timeout_ms == 0) {
+        DSM_LOG_ERR("DISCOVERY_TIMEOUT_MS debe ser mayor que cero");
+        return DSM_ERR_CONFIG;
+    }
+
+    if (cfg->send_timeout_ms == 0) {
+        DSM_LOG_ERR("SEND_TIMEOUT_MS debe ser mayor que cero");
+        return DSM_ERR_CONFIG;
+    }
+
+    if (cfg->request_timeout_ms == 0) {
+        DSM_LOG_ERR("REQUEST_TIMEOUT_MS debe ser mayor que cero");
+        return DSM_ERR_CONFIG;
+    }
+
     if (cfg->home_slack_permille < 1000) {
         DSM_LOG_ERR("HOME_SLACK no puede ser menor que 1.0, equivalente a 1000 por mil");
         return DSM_ERR_CONFIG;

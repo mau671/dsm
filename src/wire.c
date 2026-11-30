@@ -883,10 +883,11 @@ bool dsm_msg_is_response(uint16_t type)
     return (type == MSG_WELCOME || type == MSG_JOIN_ACK ||
             type == MSG_PAGE_DATA || type == MSG_GRANT ||
             type == MSG_INVALIDATE_ACK || type == MSG_DOWNGRADE_ACK ||
-            type == MSG_WRITEBACK_ACK || type == MSG_LOCK_GRANT ||
-            type == MSG_QUERY_RESP || type == MSG_DIST_DONE ||
-            type == MSG_ALLOC_RESP || type == MSG_FREE_RESP ||
-            type == MSG_NACK);
+            type == MSG_WRITEBACK_ACK || type == MSG_PARITY_ACK ||
+            type == MSG_STRIPE_PUT_ACK || type == MSG_STRIPE_DATA ||
+            type == MSG_LOCK_GRANT || type == MSG_QUERY_RESP ||
+            type == MSG_DIST_DONE || type == MSG_ALLOC_RESP ||
+            type == MSG_FREE_RESP || type == MSG_NACK);
 }
 
 bool dsm_msg_is_membership(uint16_t type)

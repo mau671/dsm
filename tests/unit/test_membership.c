@@ -440,6 +440,141 @@ static int test_membership_join_grace_period(void)
     return 0;
 }
 
+static int test_membership_clock_skew_and_merge_invariants(void)
+{
+    dsm_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cfg.page_size = 4096;
+    ctx.cfg.node_mem = 256ULL << 20;
+    ctx.cfg.max_runtime_nodes = 256;
+    ctx.cfg.hb_interval_ms = 500;
+    ctx.cfg.hb_suspect = 3;
+    ctx.cfg.hb_dead = 6;
+    ctx.cfg.reconnect_max_ms = 5000;
+
+    membership_init(&ctx);
+    ctx.memb.self_slot = 0;
+    memset(ctx.memb.self_uuid, 0x11, 16);
+    ctx.memb.epoch = 5;
+    membership_add_self(&ctx);
+
+    /* Un reloj de evaluación ligeramente anterior a joined_ms o last_hb_ms no
+     * debe subdesbordar ni declarar DEAD a un nodo sano o recién unido. */
+    ctx.memb.nodes[1].slot = 1;
+    memset(ctx.memb.nodes[1].uuid, 0x22, 16);
+    ctx.memb.nodes[1].state = DSM_NODE_ALIVE;
+    ctx.memb.nodes[1].incarnation = 1;
+    ctx.memb.nodes[1].mem_pages = 1024;
+    ctx.memb.nodes[1].free_pages = 400;
+    ctx.memb.nodes[1].joined_ms = 2000;
+    ctx.memb.nodes[1].last_hb_ms = 2000;
+    ctx.memb.nodes[1].hb_seen = 0;
+    ctx.memb.present[0] |= (1u << 1);
+
+    membership_evaluate(&ctx, 1900);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_ALIVE);
+    CHECK(membership_slot_present(&ctx, 1) == true);
+
+    ctx.memb.nodes[1].hb_seen = 1;
+    ctx.memb.nodes[1].last_hb_ms = 3000;
+    membership_evaluate(&ctx, 2900);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_ALIVE);
+    CHECK(ctx.memb.nodes[1].missed_hb == 0);
+    CHECK(membership_slot_present(&ctx, 1) == true);
+
+    /* Llevar el nodo 1 a SUSPECT tras 4 latidos perdidos. */
+    membership_evaluate(&ctx, 5000);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_SUSPECT);
+    CHECK(ctx.memb.nodes[1].missed_hb == 4);
+
+    /* Un WELCOME de la misma época que lista al nodo 1 como ALIVE no puede
+     * reiniciar su estado SUSPECT, sus latidos perdidos ni sus free_pages. */
+    welcome_t w;
+    memset(&w, 0, sizeof(w));
+    w.epoch = 5;
+    memset(w.origin_uuid, 0x33, 16);
+    w.count = 1;
+    memcpy(w.members[0].uuid, ctx.memb.nodes[1].uuid, 16);
+    w.members[0].slot = 1;
+    w.members[0].ip = htonl(INADDR_LOOPBACK);
+    w.members[0].port = 27601;
+    w.members[0].state = DSM_NODE_ALIVE;
+    w.members[0].incarnation = 1;
+    w.members[0].mem_pages = 1024;
+
+    membership_merge_wire(&ctx.memb, &w);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_SUSPECT);
+    CHECK(ctx.memb.nodes[1].missed_hb == 4);
+    CHECK(ctx.memb.nodes[1].hb_seen == 1);
+    CHECK(ctx.memb.nodes[1].free_pages == 400);
+
+    /* Un latido extendido con UUID distinto no refresca al titular ni altera
+     * sus páginas libres. */
+    uint8_t hb_buf[DSM_HEARTBEAT_ID_WIRE_LEN];
+    uint64_t inc_net = dsm_htonll(1);
+    uint32_t bad_free = htonl(999);
+    memcpy(hb_buf, &inc_net, 8);
+    memcpy(hb_buf + 8, &bad_free, 4);
+    membership_wire_t bad_ident;
+    memset(&bad_ident, 0, sizeof(bad_ident));
+    memset(bad_ident.uuid, 0x99, 16);
+    bad_ident.slot = 1;
+    bad_ident.ip = htonl(INADDR_LOOPBACK);
+    bad_ident.port = 27601;
+    bad_ident.state = DSM_NODE_ALIVE;
+    bad_ident.incarnation = 1;
+    bad_ident.mem_pages = 1024;
+    dsm_pack_membership(&bad_ident, hb_buf + DSM_HEARTBEAT_WIRE_LEN);
+
+    dsm_msg_t hb_msg;
+    memset(&hb_msg, 0, sizeof(hb_msg));
+    hb_msg.hdr.type = MSG_HEARTBEAT;
+    hb_msg.hdr.src_slot = 1;
+    hb_msg.hdr.payload_len = DSM_HEARTBEAT_ID_WIRE_LEN;
+    hb_msg.payload = hb_buf;
+
+    membership_on_heartbeat(&ctx, &hb_msg);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_SUSPECT);
+    CHECK(ctx.memb.nodes[1].missed_hb == 4);
+    CHECK(ctx.memb.nodes[1].free_pages == 400);
+
+    /* Al declarar DEAD al nodo 1, la época avanza y un WELCOME atrasado o de
+     * la misma época no resucita la ranura. */
+    membership_evaluate(&ctx, 7000);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_DEAD);
+    CHECK(membership_slot_present(&ctx, 1) == false);
+    CHECK(ctx.memb.epoch == 6);
+
+    uint8_t w_buf[DSM_WELCOME_WIRE_MAX];
+    size_t w_len = dsm_pack_welcome(&w, w_buf, sizeof(w_buf));
+    REQUIRE(w_len > 0);
+    dsm_msg_t w_msg;
+    memset(&w_msg, 0, sizeof(w_msg));
+    w_msg.hdr.type = MSG_WELCOME;
+    w_msg.hdr.epoch = 5;
+    w_msg.hdr.payload_len = (uint32_t)w_len;
+    w_msg.payload = w_buf;
+
+    membership_on_welcome(&ctx, &w_msg);
+    CHECK(membership_slot_present(&ctx, 1) == false);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_DEAD);
+
+    /* Incluso con época vigente y fuera de cuarentena, la misma identidad ya
+     * declarada DEAD no reingresa mediante WELCOME. */
+    ctx.memb.reusable_after_ms[1] = 0;
+    w.epoch = 6;
+    w_len = dsm_pack_welcome(&w, w_buf, sizeof(w_buf));
+    REQUIRE(w_len > 0);
+    w_msg.hdr.epoch = 6;
+    w_msg.hdr.payload_len = (uint32_t)w_len;
+    membership_on_welcome(&ctx, &w_msg);
+    CHECK(membership_slot_present(&ctx, 1) == false);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_DEAD);
+
+    membership_destroy(&ctx);
+    return 0;
+}
+
 int main(void)
 {
     printf("=== Test Suite: Membership ===\n");
@@ -450,6 +585,7 @@ int main(void)
     RUN_TEST(test_membership_heartbeat_revival);
     RUN_TEST(test_membership_node_down_handling);
     RUN_TEST(test_membership_join_grace_period);
+    RUN_TEST(test_membership_clock_skew_and_merge_invariants);
     RUN_TEST(test_membership_concurrent_stress);
 
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);

@@ -1156,6 +1156,14 @@ static int test_rig_validacion_directa(void)
     RIG_MUT(request_retries, 0u);
     RIG_MUT(request_retries, DSM_MAX_REQUEST_RETRIES + 1u);
     RIG_MUT_OK(request_retries, DSM_MAX_REQUEST_RETRIES);
+    RIG_MUT(connect_timeout_ms, 0u);
+    RIG_MUT(discovery_timeout_ms, 0u);
+    RIG_MUT(send_timeout_ms, 0u);
+    RIG_MUT(request_timeout_ms, 0u);
+    RIG_MUT_OK(connect_timeout_ms, 1u);
+    RIG_MUT_OK(discovery_timeout_ms, 1u);
+    RIG_MUT_OK(send_timeout_ms, 1u);
+    RIG_MUT_OK(request_timeout_ms, 1u);
     RIG_MUT(reconnect_min_ms, base.reconnect_max_ms + 1u);
     RIG_MUT_OK(reconnect_min_ms, base.reconnect_max_ms);
     RIG_MUT(max_runtime_nodes, (uint32_t)MAX_NODES + 1u);
@@ -1476,6 +1484,71 @@ static int test_request_retries_un_solo_intento(void)
     return 0;
 }
 
+static int test_query_dir_off_listener(void)
+{
+    uint16_t peer_port = 0;
+    int peer_fd = peer_listen(&peer_port);
+    REQUIRE(peer_fd >= 0);
+
+    dsm_ctx_t *ctx = rpc_ctx_create(peer_port, 1, 200);
+    REQUIRE(ctx != NULL);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port        = htons(ctx->net.listen_port);
+
+    int qfd = dsm_connect_timeout(&addr, 500);
+    REQUIRE(qfd >= 0);
+
+    query_req_t q;
+    memset(&q, 0, sizeof(q));
+    q.kind  = DSM_QUERY_DIR;
+    q.scope = DSM_QUERY_GLOBAL;
+    q.first = 0;
+    q.max   = 4;
+
+    uint8_t qpay[DSM_QUERY_REQ_LEN];
+    dsm_pack_query_req(&q, qpay);
+
+    msg_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic         = DSM_MAGIC;
+    hdr.cluster_id    = ctx->cfg.cluster_id;
+    hdr.proto_version = DSM_PROTO_VERSION;
+    hdr.type          = MSG_QUERY_REQ;
+    hdr.src_slot      = DSM_SLOT_NONE;
+    hdr.dst_slot      = 0;
+    hdr.req_id        = 77;
+    hdr.payload_len   = DSM_QUERY_REQ_LEN;
+
+    uint8_t raw[DSM_HDR_LEN];
+    dsm_wire_finish(&hdr, raw, qpay, DSM_QUERY_REQ_LEN);
+    REQUIRE(dsm_send_full(qfd, raw, DSM_HDR_LEN) == 0);
+    REQUIRE(dsm_send_full(qfd, qpay, DSM_QUERY_REQ_LEN) == 0);
+
+    uint8_t rx_raw[DSM_HDR_LEN];
+    REQUIRE(dsm_read_full_deadline(qfd, rx_raw, DSM_HDR_LEN, 1000) == DSM_OK);
+    msg_header_t rx_hdr;
+    REQUIRE(dsm_wire_unpack(rx_raw, &rx_hdr) == DSM_OK);
+    CHECK(rx_hdr.type == MSG_QUERY_RESP);
+    CHECK(rx_hdr.req_id == 77);
+
+    if (rx_hdr.payload_len > 0) {
+        uint8_t *rx_pay = malloc(rx_hdr.payload_len);
+        REQUIRE(rx_pay != NULL);
+        REQUIRE(dsm_read_full_deadline(qfd, rx_pay, rx_hdr.payload_len, 1000) == DSM_OK);
+        CHECK(dsm_wire_validate(&rx_hdr, rx_raw, rx_pay, ctx->cfg.cluster_id) == DSM_OK);
+        free(rx_pay);
+    }
+
+    close(qfd);
+    rpc_ctx_destroy(ctx);
+    close(peer_fd);
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 
 int main(void)
@@ -1502,6 +1575,7 @@ int main(void)
     RUN_TEST(test_rig_hash_sobrevive_al_rechazo);
     RUN_TEST(test_request_retries_reintenta);
     RUN_TEST(test_request_retries_un_solo_intento);
+    RUN_TEST(test_query_dir_off_listener);
 
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;
