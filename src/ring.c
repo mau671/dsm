@@ -1,3 +1,10 @@
+/**
+ * @file ring.c
+ * @brief Construye el anillo ponderado que asigna homes determinísticamente.
+ *
+ * Proyecta vnodes según la memoria aportada y resuelve el custodio de cada
+ * página a partir de la membresía vigente.
+ */
 #include "ring.h"
 #include "dsm_internal.h"
 #include <pthread.h>

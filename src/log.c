@@ -1,3 +1,10 @@
+/**
+ * @file log.c
+ * @brief Filtra y formatea los mensajes de diagnóstico del sistema DSM.
+ *
+ * El nivel se controla mediante la configuración del logger o DSM_LOG_LEVEL;
+ * las macros de log.h añaden el archivo y la línea de origen.
+ */
 #include "log.h"
 #include <stdarg.h>
 #include <stdlib.h>

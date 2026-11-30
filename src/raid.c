@@ -1,3 +1,10 @@
+/**
+ * @file raid.c
+ * @brief Mantiene la paridad XOR de las franjas y reconstruye piezas perdidas.
+ *
+ * Gestiona marcos de paridad bajo demanda, deltas de writeback, solicitudes de
+ * datos y la reconstrucción en un hilo separado del listener.
+ */
 #include "raid.h"
 #include "dsm_internal.h"
 #include "sigsegv.h"

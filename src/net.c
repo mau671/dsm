@@ -1,3 +1,10 @@
+/**
+ * @file net.c
+ * @brief Proporciona transporte TCP, RPC correlacionadas y recepción de mensajes.
+ *
+ * El listener valida tramas y completa solicitudes pendientes o encola mensajes
+ * asíncronos; los workers procesan estos últimos fuera del hilo de red.
+ */
 #include "net.h"
 #include "dsm_internal.h"
 #include "wire.h"

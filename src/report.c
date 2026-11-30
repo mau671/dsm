@@ -1,3 +1,10 @@
+/**
+ * @file report.c
+ * @brief Recopila información de nodos y páginas para consultas y reportes.
+ *
+ * Consulta los miembros vivos y genera tablas de texto y archivos HTML en el
+ * sistema de archivos del proceso que solicita el informe.
+ */
 #include "dsm.h"
 #include "dsm_internal.h"
 #include "discovery.h"

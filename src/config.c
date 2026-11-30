@@ -1,3 +1,10 @@
+/**
+ * @file config.c
+ * @brief Carga, valida y presenta la configuración local del nodo DSM.
+ *
+ * También calcula el hash canónico de los parámetros que deben coincidir
+ * entre miembros; las opciones locales de cada proceso quedan fuera de él.
+ */
 #include "config.h"
 #include "wire.h"
 #include "log.h"

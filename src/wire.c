@@ -1,3 +1,10 @@
+/**
+ * @file wire.c
+ * @brief Serializa y valida los mensajes del protocolo DSM.
+ *
+ * Convierte campos entre el formato en memoria y el formato de red, valida
+ * longitudes por tipo de mensaje y calcula el CRC32 de las tramas.
+ */
 #include "wire.h"
 #include <string.h>
 #include <arpa/inet.h>

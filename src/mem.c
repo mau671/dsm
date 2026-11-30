@@ -1,3 +1,10 @@
+/**
+ * @file mem.c
+ * @brief Gestiona la vista virtual DSM, sus permisos y los marcos de respaldo.
+ *
+ * Mapea el memfd en la vista de la aplicación y en un alias interno RW; el
+ * respaldo de páginas custodias vive en memoria del proceso, no en disco.
+ */
 #include "mem.h"
 #include "log.h"
 #include <stdbool.h>

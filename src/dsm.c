@@ -1,3 +1,10 @@
+/**
+ * @file dsm.c
+ * @brief Implementa el API público y compone el ciclo de vida del nodo DSM.
+ *
+ * Integra los subsistemas, administra las reservas globales de la vista y
+ * expone sincronización, ejecución distribuida y consultas a las aplicaciones.
+ */
 #include "dsm.h"
 #include "dsm_internal.h"
 #include "sigsegv.h"

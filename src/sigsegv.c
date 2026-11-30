@@ -1,3 +1,10 @@
+/**
+ * @file sigsegv.c
+ * @brief Captura fallos de la vista DSM y los entrega a los despachadores.
+ *
+ * El manejador usa una ranura TLS y una cola acotada sin cerrojos; no realiza
+ * operaciones de red ni resuelve páginas dentro del contexto de señal.
+ */
 #include "sigsegv.h"
 #include "dsm_internal.h"
 #include <signal.h>

@@ -1,3 +1,10 @@
+/**
+ * @file dist.c
+ * @brief Registra kernels y coordina trabajos divididos en particiones DSM.
+ *
+ * Envía las particiones a los workers, recoge sus resultados y verifica el
+ * CRC agregado. Los kernels se ejecutan en los hilos worker existentes.
+ */
 #include "dist.h"
 #include "dsm_internal.h"
 #include "sigsegv.h"

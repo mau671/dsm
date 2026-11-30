@@ -1,3 +1,10 @@
+/**
+ * @file msi.c
+ * @brief Implementa las transiciones MSI locales y el directorio del home.
+ *
+ * Coordina solicitudes de página, permisos, invalidaciones, writeback y
+ * traspasos; serializa transacciones por página y descarta respuestas obsoletas.
+ */
 #include "msi.h"
 #include "dsm_internal.h"
 

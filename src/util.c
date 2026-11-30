@@ -1,3 +1,10 @@
+/**
+ * @file util.c
+ * @brief Reúne utilidades POSIX para plazos, E/S completa, sockets e identidad.
+ *
+ * Las lecturas y escrituras con plazo usan deadlines explícitos; el módulo
+ * también gestiona los UUID persistentes y efímeros de los nodos.
+ */
 #include "util.h"
 #include "dsm_types.h"
 #include <stdio.h>

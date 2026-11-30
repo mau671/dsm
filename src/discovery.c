@@ -1,3 +1,10 @@
+/**
+ * @file discovery.c
+ * @brief Descubre pares y mantiene la vista local de membresía del clúster.
+ *
+ * Gestiona anuncios UDP, incorporación por TCP, latidos y consultas de estado.
+ * La recuperación que puede esperar respuestas de red se delega a workers.
+ */
 #include "discovery.h"
 #include "dsm.h"
 #include "dsm_internal.h"

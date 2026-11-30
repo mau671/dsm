@@ -1,3 +1,10 @@
+/**
+ * @file sync.c
+ * @brief Implementa cerrojos y barreras distribuidos con custodio determinista.
+ *
+ * Registra esperas por solicitud, confirma concesiones y reconstruye el estado
+ * de cerrojos cuando cambia la membresía.
+ */
 #include "sync.h"
 #include "dsm_internal.h"
 #include "ring.h"

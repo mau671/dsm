@@ -1,3 +1,10 @@
+/**
+ * @file worker.c
+ * @brief Procesa mensajes de red y fallos de página fuera de los hilos críticos.
+ *
+ * Mantiene la cola acotada de mensajes para workers y los despachadores que
+ * resuelven las ranuras publicadas por el manejador de SIGSEGV.
+ */
 #include "worker.h"
 #include "dsm_internal.h"
 #include "sigsegv.h"

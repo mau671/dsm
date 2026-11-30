@@ -53,8 +53,12 @@ extern "C" {
  * MSI y la memoria virtual (vista mapeada en la dirección base configurada
  * más un alias de lectura/escritura sobre el mismo memfd), instala el
  * manejador de SIGSEGV, arranca los hilos de red, workers y despachadores, y
- * ejecuta el descubrimiento y la unión al cluster. Si no se detecta ningún
- * par, el nodo asume el rol de primer nodo (ranura 0, época 1).
+ * ejecuta el descubrimiento y la unión al clúster. DSM_NODE_MODE=client
+ * permite usar la vista sin aportar memoria; el valor predeterminado, node,
+ * aporta NODE_MEM y puede custodiar páginas. Sin redundancia, un nodo que no
+ * encuentra pares inicia el clúster en la ranura 0; un cliente necesita al
+ * menos un nodo que aporte memoria. Con REDUNDANCY=true, la unión espera al
+ * menos tres nodos con memoria y falla con DSM_ERR_CONFIG si no los encuentra.
  *
  * Si el subsistema ya está inicializado, la llamada no hace nada, registra
  * una advertencia y devuelve DSM_OK.
@@ -211,13 +215,15 @@ dsm_status_t dsm_alloc(uint64_t size, void **out);
 dsm_status_t dsm_free(void *ptr, uint64_t size);
 
 /**
- * @brief Persiste las páginas modificadas localmente.
+ * @brief Sincroniza las páginas modificadas con sus nodos custodios.
  *
  * Recorre la tabla local de páginas y, para cada página en estado Modified,
- * persiste su contenido a través de su nodo custodio. Las páginas en estado
- * Shared o Invalid no se tocan.
+ * envía su contenido al nodo custodio o lo copia a su respaldo local. Las
+ * páginas en estado Shared o Invalid no se tocan. Estos respaldos y la paridad
+ * se mantienen en RAM; dsm_sync() no escribe a almacenamiento persistente y no
+ * garantiza recuperar el estado tras reiniciar todos los procesos.
  *
- * @return DSM_OK si todas las páginas se persistieron; el primer código de
+ * @return DSM_OK si todas las páginas se sincronizaron; el primer código de
  *         error encontrado si alguna falla. DSM_ERR_NOT_INIT si el subsistema no
  *         está inicializado; DSM_ERR_NET si el enlace con un custodio falla o
  *         este rechaza el WRITEBACK; DSM_ERR_TIMEOUT si expira el plazo de la
@@ -237,19 +243,20 @@ dsm_status_t dsm_sync(void);
  * concesión es local; en caso contrario se envía MSG_LOCK_REQ al custodio y el
  * hilo espera MSG_LOCK_GRANT con un plazo de LOCK_TIMEOUT_MS. La propiedad se
  * registra por hilo, de modo que dos hilos del mismo nodo quedan serializados
- * igual que dos nodos distintos. Si el hilo poseedor termina sin liberar, el
- * cerrojo permanece retenido hasta LOCK_TIMEOUT_MS. Al caer el custodio, los
- * nodos supervivientes migran la propiedad y la cola al nuevo custodio; si el
- * dueño también cayó, el cerrojo queda libre y se concede al primero de la
- * cola. Las concesiones de una época anterior se descartan.
+ * igual que dos nodos distintos. LOCK_TIMEOUT_MS limita la espera para adquirir,
+ * no la duración de la propiedad: si el hilo poseedor termina sin llamar a
+ * dsm_unlock(), el cerrojo no se libera automáticamente. Al caer un nodo, los
+ * supervivientes migran la propiedad y las esperas al custodio nuevo; un
+ * cerrojo cuyo dueño murió queda libre y se entrega según la cola reconstruida.
+ * Las concesiones de una época anterior se descartan.
  *
  * @param lock_id Identificador del cerrojo.
  * @return DSM_OK si el cerrojo quedó adquirido; DSM_ERR_NOT_INIT si el
  *         subsistema no está inicializado; DSM_ERR_BUSY si el hilo ya posee
  *         ese cerrojo; DSM_ERR_TIMEOUT si el custodio no concede dentro
  *         del plazo; DSM_ERR_NO_SPACE si se agotan las entradas locales de
- *         espera o la cola del custodio; DSM_ERR_NET si el enlace con el
- *         custodio falla.
+ *         espera o la cola del custodio; DSM_ERR_MEM si falla la inicialización
+ *         del semáforo de espera; DSM_ERR_NET si el enlace con el custodio falla.
  */
 dsm_status_t dsm_lock(uint32_t lock_id);
 
@@ -321,7 +328,8 @@ typedef struct {
  *
  * El nodo trabajador rellena esta estructura al terminar la partición. El
  * campo @p crc32 resume los datos de salida y permite verificar el trabajo con
- * dsm_dist_verify().
+ * dsm_dist_verify(). En el protocolo, @p items se transmite como entero de
+ * 32 bits y no conserva valores mayores que UINT32_MAX.
  */
 typedef struct {
     /** Ranura del nodo que ejecutó la partición. */
@@ -383,8 +391,9 @@ dsm_status_t dsm_dist_register(uint32_t kernel_id, dsm_dist_kernel_fn fn,
  * Asocia @p job_id con el kernel @p kernel_id y reparte las particiones de
  * @p parts entre los nodos de @p workers. Cada trabajador ejecuta el kernel
  * sobre las particiones que le corresponden y acumula su resultado, que se
- * consulta después con dsm_dist_collect(). El plazo @p timeout_ms acota la
- * fase de envío y arranque de las particiones.
+ * consulta después con dsm_dist_collect(). El valor @p timeout_ms se incluye
+ * en el mensaje enviado a cada worker, pero el worker actual no lo aplica como
+ * plazo de ejecución ni cancela un kernel que lo exceda.
  *
  * @param job_id Identificador del trabajo. No debe estar ya en uso.
  * @param kernel_id Identificador de un kernel registrado con
@@ -398,17 +407,18 @@ dsm_status_t dsm_dist_register(uint32_t kernel_id, dsm_dist_kernel_fn fn,
  *        si @p nworkers es mayor que cero.
  * @param nworkers Cantidad de nodos del arreglo @p workers. Debe ser mayor
  *        que cero.
- * @param timeout_ms Plazo en milisegundos para arrancar el trabajo. Debe ser
- *        mayor que cero.
+ * @param timeout_ms Valor incluido en el mensaje de lanzamiento. Debe ser mayor
+ *        que cero; no limita la duración del kernel. Use
+ *        dsm_dist_collect() o dsm_dist_verify() para esperar resultados con su
+ *        propio plazo.
  * @return DSM_OK en éxito; DSM_ERR_NOT_INIT si el subsistema no está
  *         inicializado; DSM_ERR_INVALID si algún puntero obligatorio es NULL
  *         o algún conteo o plazo es cero; DSM_ERR_INVALID si @p kernel_id no
  *         está registrado, @p job_id ya está en uso o alguna ranura de
  *         @p workers no pertenece a la membresía; DSM_ERR_NO_SPACE si no hay
  *         entradas libres para el trabajo o sus particiones; DSM_ERR_NET si
- *         falla el envío a un trabajador. El plazo @p timeout_ms acota la fase
- *         de arranque en el trabajador, pero esta llamada no espera los
- *         resultados y nunca devuelve DSM_ERR_TIMEOUT.
+ *         falla el envío a un trabajador. Esta llamada retorna después del
+ *         envío y no espera los resultados; no devuelve DSM_ERR_TIMEOUT.
  */
 dsm_status_t dsm_dist_launch(uint32_t job_id, uint32_t kernel_id,
                              const dsm_dist_part_t *parts, uint32_t nparts,
@@ -523,12 +533,12 @@ dsm_status_t dsm_global_size(uint64_t *out);
 /**
  * @brief Obtiene una instantánea de las estadísticas del nodo local.
  *
- * Rellena @p out con los contadores acumulados del nodo (fallos de lectura y
- * escritura, mensajes y bytes enviados y recibidos, invalidaciones, latencia
- * acumulada de fallos, operaciones pendientes, uso del conjunto de espera,
- * fallos encolados y despertados) y con el conteo actual de páginas locales en
- * estado Modified, Shared e Invalid. La estructura se sobrescribe por completo:
- * los valores previos de @p out se descartan.
+ * Rellena @p out con los contadores acumulados del nodo: fallos y latencia,
+ * mensajes y bytes, invalidaciones, respuestas obsoletas descartadas, uso de
+ * esperas, paridad y reconstrucciones, trabajos distribuidos y latidos
+ * perdidos. También incluye el conteo actual de páginas locales en estado
+ * Modified, Shared e Invalid. La estructura se sobrescribe por completo: los
+ * valores previos de @p out se descartan.
  *
  * @param out Puntero a la estructura que recibe la instantánea. No puede ser
  *        NULL.
