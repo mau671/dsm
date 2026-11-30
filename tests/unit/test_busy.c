@@ -300,6 +300,178 @@ static int test_shared_solicitante_no_es_fantasma(void)
     return 0;
 }
 
+static int test_page_move_rechaza_modificada_y_no_home(void)
+{
+    dsm_ctx_t *ctx = ctx_create();
+    if (!ctx) return -1;
+
+    uint32_t page = 4;
+    uint8_t *payload = malloc(PAGE_BYTES);
+    REQUIRE(payload != NULL);
+    memset(payload, 0x7Au, PAGE_BYTES);
+
+    ctx->msi.dir[page].state = DSM_DIR_MODIFIED;
+    ctx->msi.dir[page].owner = 0;
+    ctx->msi.dir[page].version = 3;
+    ctx->msi.home_map[page] = 0;
+
+    dsm_msg_t move_msg;
+    memset(&move_msg, 0, sizeof(move_msg));
+    move_msg.hdr.magic = DSM_MAGIC;
+    move_msg.hdr.cluster_id = ctx->cfg.cluster_id;
+    move_msg.hdr.proto_version = DSM_PROTO_VERSION;
+    move_msg.hdr.type = MSG_PAGE_MOVE;
+    move_msg.hdr.src_slot = 1;
+    move_msg.hdr.page_id = page;
+    move_msg.hdr.tseq = 9;
+    move_msg.hdr.payload_len = PAGE_BYTES;
+    move_msg.hdr.flags = DSM_FLAG_HAS_DATA;
+    move_msg.payload = payload;
+
+    msi_on_page_move(ctx, &move_msg);
+
+    CHECK(ctx->msi.dir[page].state == DSM_DIR_MODIFIED);
+    CHECK(ctx->msi.dir[page].owner == 0);
+    CHECK(ctx->msi.dir[page].version == 3);
+    CHECK(ctx->msi.dir[page].busy == 0);
+    CHECK(!dsm_mem_backing_has(&ctx->mem, page));
+
+    free(payload);
+    ctx_destroy(ctx);
+    return 0;
+}
+
+static int test_inval_descarta_page_data_misma_tseq(void)
+{
+    dsm_ctx_t *ctx = ctx_create();
+    if (!ctx) return -1;
+
+    uint32_t page = 5;
+    uint8_t *payload = malloc(PAGE_BYTES);
+    REQUIRE(payload != NULL);
+    memset(payload, 0x55u, PAGE_BYTES);
+
+    ctx->mem.local[page].state = DSM_PAGE_IS_PEND;
+    ctx->mem.local[page].tseq_seen = 4;
+
+    dsm_msg_t inv;
+    memset(&inv, 0, sizeof(inv));
+    inv.hdr.magic = DSM_MAGIC;
+    inv.hdr.cluster_id = ctx->cfg.cluster_id;
+    inv.hdr.proto_version = DSM_PROTO_VERSION;
+    inv.hdr.type = MSG_INVALIDATE;
+    inv.hdr.src_slot = 0;
+    inv.hdr.page_id = page;
+    inv.hdr.tseq = 5;
+    msi_on_invalidate(ctx, &inv);
+    CHECK(ctx->mem.local[page].state == DSM_PAGE_I);
+    CHECK(ctx->mem.local[page].tseq_seen == 5);
+
+    ctx->mem.local[page].state = DSM_PAGE_IS_PEND;
+    dsm_msg_t pdata;
+    memset(&pdata, 0, sizeof(pdata));
+    pdata.hdr.magic = DSM_MAGIC;
+    pdata.hdr.cluster_id = ctx->cfg.cluster_id;
+    pdata.hdr.proto_version = DSM_PROTO_VERSION;
+    pdata.hdr.type = MSG_PAGE_DATA;
+    pdata.hdr.src_slot = 0;
+    pdata.hdr.page_id = page;
+    pdata.hdr.tseq = 5;
+    pdata.hdr.payload_len = PAGE_BYTES;
+    pdata.payload = payload;
+    msi_on_page_data(ctx, &pdata);
+
+    CHECK(ctx->mem.local[page].state == DSM_PAGE_I);
+
+    free(payload);
+    ctx_destroy(ctx);
+    return 0;
+}
+
+static int test_release_page_limpia_dir_y_respaldo(void)
+{
+    dsm_ctx_t *ctx = ctx_create();
+    if (!ctx) return -1;
+
+    uint32_t page = 6;
+    uint8_t *pattern = malloc(PAGE_BYTES);
+    REQUIRE(pattern != NULL);
+    memset(pattern, 0x6Bu, PAGE_BYTES);
+    REQUIRE(dsm_mem_backing_store(&ctx->mem, page, pattern) == DSM_OK);
+
+    ctx->mem.local[page].state = DSM_PAGE_S;
+    ctx->msi.dir[page].state = DSM_DIR_SHARED;
+    ctx->msi.dir[page].owner = DSM_SLOT_NONE;
+    ctx->msi.dir[page].copyset[0] = 1u;
+    ctx->msi.owner_tseq[page] = 0;
+
+    CHECK(msi_release_page(ctx, page) == DSM_OK);
+    CHECK(ctx->msi.dir[page].state == DSM_DIR_UNCACHED);
+    CHECK(ctx->msi.dir[page].owner == DSM_SLOT_NONE);
+    CHECK(ctx->msi.dir[page].busy == 0);
+    CHECK(ctx->mem.local[page].state == DSM_PAGE_I);
+    CHECK(!dsm_mem_backing_has(&ctx->mem, page));
+
+    free(pattern);
+    ctx_destroy(ctx);
+    return 0;
+}
+
+typedef struct {
+    fault_slot_t *slots;
+    uint32_t      count;
+} fq_prod_arg_t;
+
+static void *fq_producer_thread(void *arg)
+{
+    fq_prod_arg_t *p = (fq_prod_arg_t *)arg;
+    for (uint32_t i = 0; i < p->count; i++) {
+        p->slots[i].page = i;
+        p->slots[i].done = 0;
+        while (!faultq_push(&p->slots[i])) {
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+static int test_faultq_concurrent_push_pop(void)
+{
+    REQUIRE(faultq_init() == 0);
+
+    enum { NTHREADS = 4, PER_THREAD = 128 };
+    fault_slot_t slots[NTHREADS][PER_THREAD];
+    memset(slots, 0, sizeof(slots));
+
+    pthread_t th[NTHREADS];
+    fq_prod_arg_t args[NTHREADS];
+    for (int i = 0; i < NTHREADS; i++) {
+        args[i].slots = slots[i];
+        args[i].count = PER_THREAD;
+        REQUIRE(pthread_create(&th[i], NULL, fq_producer_thread, &args[i]) == 0);
+    }
+
+    uint32_t popped = 0;
+    uint32_t total = NTHREADS * PER_THREAD;
+    while (popped < total) {
+        fault_slot_t *s = faultq_pop();
+        if (!s) continue;
+        s->done = 1;
+        popped++;
+    }
+
+    for (int i = 0; i < NTHREADS; i++) {
+        pthread_join(th[i], NULL);
+        for (int j = 0; j < PER_THREAD; j++) {
+            CHECK(slots[i][j].done == 1);
+        }
+    }
+    CHECK(faultq_pop() == NULL);
+
+    faultq_destroy();
+    return 0;
+}
+
 int main(void)
 {
     printf("=== Test Suite: Busy serial del directorio MSI ===\n");
@@ -309,6 +481,10 @@ int main(void)
     RUN_TEST(test_owner_i_recupera_desde_respaldo);
     RUN_TEST(test_owner_pend_recibe_busy);
     RUN_TEST(test_shared_solicitante_no_es_fantasma);
+    RUN_TEST(test_page_move_rechaza_modificada_y_no_home);
+    RUN_TEST(test_inval_descarta_page_data_misma_tseq);
+    RUN_TEST(test_release_page_limpia_dir_y_respaldo);
+    RUN_TEST(test_faultq_concurrent_push_pop);
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;
 }

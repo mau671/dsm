@@ -71,7 +71,7 @@ static void *dispatcher_thread_main(void *arg)
         do {
             uint64_t generation = msi_page_generation(ctx, slot->page);
             rc = msi_local_fault(ctx, slot);
-            if (rc != DSM_ERR_BUSY) {
+            if (rc != DSM_ERR_BUSY && rc != DSM_ERR_AGAIN) {
                 break;
             }
             busy_attempts++;
@@ -81,6 +81,7 @@ static void *dispatcher_thread_main(void *arg)
                 DSM_LOG_WARN("Fallo de la página %u sin progreso tras %u "
                              "reintentos; se libera la ranura",
                              slot->page, busy_attempts);
+                if (rc == DSM_ERR_AGAIN) rc = DSM_ERR_BUSY;
                 break;
             }
             if (deadline_us == 0) {
@@ -96,11 +97,29 @@ static void *dispatcher_thread_main(void *arg)
                 rc = DSM_ERR_TIMEOUT;
                 break;
             }
-            int wait_rc = msi_page_wait(ctx, slot->page, slot, generation,
-                                        remaining_ms);
-            if (wait_rc != DSM_OK) {
-                rc = wait_rc;
-                break;
+            if (rc == DSM_ERR_AGAIN) {
+                /* La transición local ya se revirtió; esperamos brevemente en
+                 * la condvar sobre la generación posterior al rollback para
+                 * evitar un bucle cerrado ante un rechazo transitorio del home. */
+                uint64_t wait_gen = msi_page_generation(ctx, slot->page);
+                uint32_t backoff_ms = (remaining_ms < 10u) ? remaining_ms : 10u;
+                int wait_rc = msi_page_wait(ctx, slot->page, slot, wait_gen,
+                                            backoff_ms);
+                if (wait_rc == DSM_ERR_TIMEOUT && backoff_ms == remaining_ms) {
+                    rc = DSM_ERR_TIMEOUT;
+                    break;
+                }
+                if (wait_rc != DSM_OK && wait_rc != DSM_ERR_TIMEOUT) {
+                    rc = wait_rc;
+                    break;
+                }
+            } else {
+                int wait_rc = msi_page_wait(ctx, slot->page, slot, generation,
+                                            remaining_ms);
+                if (wait_rc != DSM_OK) {
+                    rc = wait_rc;
+                    break;
+                }
             }
         } while (atomic_load(&ctx->running));
         uint64_t elapsed = mono_us() - t0;

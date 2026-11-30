@@ -12,6 +12,7 @@
 #include <string.h>
 #include <errno.h>
 #include <time.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -140,6 +141,7 @@ fault_slot_t *faultq_pop(void)
     }
 
     uint32_t pos = atomic_load_explicit(&g_fq_head, memory_order_relaxed);
+    uint32_t yields = 0;
 
     for (;;) {
         fault_cell_t *cell = &g_fault_queue[pos & mask];
@@ -155,7 +157,21 @@ fault_slot_t *faultq_pop(void)
                 return s;
             }
         } else if (dif < 0) {
-            return NULL; /* cola vacia */
+            /* Otro productor reservó pos antes de publicar seq; ceder CPU
+             * mantiene la correspondencia 1:1 con g_fq_sem. Si vence el
+             * plazo, se repone el token antes de devolver NULL. */
+            if ((++yields & 63u) == 0) {
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                if (now.tv_sec > deadline.tv_sec ||
+                    (now.tv_sec == deadline.tv_sec &&
+                     now.tv_nsec >= deadline.tv_nsec)) {
+                    sem_post(&g_fq_sem);
+                    return NULL;
+                }
+            }
+            sched_yield();
+            pos = atomic_load_explicit(&g_fq_head, memory_order_relaxed);
         } else {
             pos = atomic_load_explicit(&g_fq_head, memory_order_relaxed);
         }

@@ -68,6 +68,8 @@ typedef struct dsm_msi {
     size_t           cap;
     /* Último home calculado para cada página (cap entradas). */
     uint32_t        *home_map;
+    /* Secuencia de concesión M vigente para validar writebacks (cap entradas). */
+    uint32_t        *owner_tseq;
     /* Cola FIFO de espera por página (cap entradas). El despachador que recibe
      * BUSY transitorio encola su ranura y aguarda en la condvar de la página;
      * los puntos de finalización difunden la señal. Sin sondeo ni suspensiones

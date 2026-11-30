@@ -142,6 +142,10 @@ static int test_on_writeback_persiste_payload(void)
     REQUIRE(payload != NULL);
     fill_pattern((uint32_t *)payload, 0x33330000u);
 
+    ctx->msi.dir[page].state = DSM_DIR_MODIFIED;
+    ctx->msi.dir[page].owner = 0;
+    ctx->msi.owner_tseq[page] = 1;
+
     dsm_msg_t msg;
     memset(&msg, 0, sizeof(msg));
     msg.hdr.magic         = DSM_MAGIC;
@@ -150,6 +154,7 @@ static int test_on_writeback_persiste_payload(void)
     msg.hdr.type          = MSG_WRITEBACK;
     msg.hdr.src_slot      = 0;
     msg.hdr.page_id       = page;
+    msg.hdr.tseq          = 1;
     msg.hdr.payload_len   = PAGE_BYTES;
     msg.hdr.flags         = DSM_FLAG_HAS_DATA;
     msg.payload           = payload;
@@ -163,6 +168,74 @@ static int test_on_writeback_persiste_payload(void)
 
     free(stored);
     free(payload);
+    ctx_single_node_destroy(ctx);
+    return 0;
+}
+
+/* Un writeback de un emisor que no posee M o con tseq obsoleto no altera el respaldo. */
+static int test_on_writeback_rechaza_obsoleto(void)
+{
+    dsm_ctx_t *ctx = ctx_single_node_create();
+    REQUIRE(ctx != NULL);
+
+    uint32_t page = 6;
+    uint8_t *fresh = malloc(PAGE_BYTES);
+    uint8_t *stale = malloc(PAGE_BYTES);
+    uint8_t *stored = malloc(PAGE_BYTES);
+    REQUIRE(fresh != NULL && stale != NULL && stored != NULL);
+
+    fill_pattern((uint32_t *)fresh, 0x44440000u);
+    fill_pattern((uint32_t *)stale, 0x99990000u);
+    REQUIRE(dsm_mem_backing_store(&ctx->mem, page, fresh) == DSM_OK);
+
+    ctx->msi.dir[page].state = DSM_DIR_MODIFIED;
+    ctx->msi.dir[page].owner = 2;
+    ctx->msi.owner_tseq[page] = 5;
+
+    dsm_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.hdr.magic         = DSM_MAGIC;
+    msg.hdr.cluster_id    = ctx->cfg.cluster_id;
+    msg.hdr.proto_version = DSM_PROTO_VERSION;
+    msg.hdr.type          = MSG_WRITEBACK;
+    msg.hdr.page_id       = page;
+    msg.hdr.payload_len   = PAGE_BYTES;
+    msg.hdr.flags         = DSM_FLAG_HAS_DATA;
+    msg.payload           = stale;
+
+    /* Remitente distinto del dueño actual. */
+    msg.hdr.src_slot = 1;
+    msg.hdr.tseq = 5;
+    msi_on_writeback(ctx, &msg);
+    CHECK(dsm_mem_backing_load(&ctx->mem, page, stored) == DSM_OK);
+    CHECK(check_pattern((const uint32_t *)stored, 0x44440000u));
+
+    /* Mismo dueño pero secuencia de una tenencia previa. */
+    msg.hdr.src_slot = 2;
+    msg.hdr.tseq = 4;
+    msi_on_writeback(ctx, &msg);
+    CHECK(dsm_mem_backing_load(&ctx->mem, page, stored) == DSM_OK);
+    CHECK(check_pattern((const uint32_t *)stored, 0x44440000u));
+
+    /* Página en estado SHARED (sin dueño M). */
+    ctx->msi.dir[page].state = DSM_DIR_SHARED;
+    ctx->msi.dir[page].owner = DSM_SLOT_NONE;
+    ctx->msi.owner_tseq[page] = 0;
+    msg.hdr.tseq = 5;
+    msi_on_writeback(ctx, &msg);
+    CHECK(dsm_mem_backing_load(&ctx->mem, page, stored) == DSM_OK);
+    CHECK(check_pattern((const uint32_t *)stored, 0x44440000u));
+
+    /* msi_writeback_page omite copiar si la página ya no está en M. */
+    fill_pattern((uint32_t *)dsm_mem_page_ptr(&ctx->mem, page), 0x77770000u);
+    ctx->mem.local[page].state = DSM_PAGE_S;
+    CHECK(msi_writeback_page(ctx, page) == DSM_OK);
+    CHECK(dsm_mem_backing_load(&ctx->mem, page, stored) == DSM_OK);
+    CHECK(check_pattern((const uint32_t *)stored, 0x44440000u));
+
+    free(stored);
+    free(stale);
+    free(fresh);
     ctx_single_node_destroy(ctx);
     return 0;
 }
@@ -195,6 +268,7 @@ int main(void)
     RUN_TEST(test_writeback_persiste_en_respaldo_local);
     RUN_TEST(test_writeback_actualiza_marco_existente);
     RUN_TEST(test_on_writeback_persiste_payload);
+    RUN_TEST(test_on_writeback_rechaza_obsoleto);
     RUN_TEST(test_marcos_respaldo_se_reutilizan);
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;

@@ -233,10 +233,10 @@ uint8_t *dsm_mem_frame_ptr(dsm_mem_t *m, uint32_t frame)
 }
 
 /* Reserva el marco fijo de una página home la primera vez que se persiste.
- * Si el respaldo está lleno devuelve DSM_ERR_NO_SPACE. */
-static int frame_ensure(dsm_mem_t *m, uint32_t page, uint32_t *out_frame)
+ * Se invoca con m->frames_mu tomado; si el respaldo está lleno devuelve
+ * DSM_ERR_NO_SPACE. */
+static int frame_ensure_locked(dsm_mem_t *m, uint32_t page, uint32_t *out_frame)
 {
-    pthread_mutex_lock(&m->frames_mu);
     uint32_t frame = m->frames[page];
     if (frame == DSM_PAGE_ID_NONE) {
         for (uint32_t i = 0; i < m->backing_pages; i++) {
@@ -248,7 +248,6 @@ static int frame_ensure(dsm_mem_t *m, uint32_t page, uint32_t *out_frame)
             }
         }
     }
-    pthread_mutex_unlock(&m->frames_mu);
 
     if (frame == DSM_PAGE_ID_NONE) return DSM_ERR_NO_SPACE;
     *out_frame = frame;
@@ -257,18 +256,26 @@ static int frame_ensure(dsm_mem_t *m, uint32_t page, uint32_t *out_frame)
 
 int dsm_mem_backing_store(dsm_mem_t *m, uint32_t page, const void *src)
 {
-    if (!src || page >= m->npages) return DSM_ERR_INVALID;
+    if (!src || !m->frames || !m->backing_state || page >= m->npages) {
+        return DSM_ERR_INVALID;
+    }
 
-    uint32_t frame = DSM_PAGE_ID_NONE;
-    int rc = frame_ensure(m, page, &frame);
-    if (rc != DSM_OK) return rc;
-
-    memcpy(dsm_mem_frame_ptr(m, frame), src, m->page_size);
-
+    /* Se mantiene frames_mu durante reserva, copia y publicación para evitar
+     * lecturas partidas o reutilización de un marco liberado en paralelo. */
     pthread_mutex_lock(&m->frames_mu);
-    m->backing_state[page] = DSM_BACKING_VALID;
+    uint32_t frame = DSM_PAGE_ID_NONE;
+    int rc = frame_ensure_locked(m, page, &frame);
+    if (rc == DSM_OK) {
+        uint8_t *dst = dsm_mem_frame_ptr(m, frame);
+        if (!dst) {
+            rc = DSM_ERR_NO_SPACE;
+        } else {
+            memcpy(dst, src, m->page_size);
+            m->backing_state[page] = DSM_BACKING_VALID;
+        }
+    }
     pthread_mutex_unlock(&m->frames_mu);
-    return DSM_OK;
+    return rc;
 }
 
 int dsm_mem_backing_load(dsm_mem_t *m, uint32_t page, void *dst)

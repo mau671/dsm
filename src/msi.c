@@ -145,6 +145,22 @@ static uint32_t dir_tseq_next(dsm_ctx_t *ctx, uint32_t page)
     return tseq;
 }
 
+/* Compara y publica tseq con la franja de página ya tomada. */
+static bool tseq_accept_locked(dsm_ctx_t *ctx, uint32_t page, uint32_t tseq)
+{
+    if (!ctx || !ctx->mem.local || page >= ctx->mem.npages || tseq == 0) {
+        return false;
+    }
+
+    if (tseq <= ctx->mem.local[page].tseq_seen) {
+        atomic_fetch_add_explicit(&ctx->ctr.tseq_discarded, 1,
+                                  memory_order_relaxed);
+        return false;
+    }
+    ctx->mem.local[page].tseq_seen = tseq;
+    return true;
+}
+
 /* Decisión centralizada: compara y, cuando procede, publica el tseq antes de
  * que el llamador instale datos o permisos. */
 static bool tseq_accept(dsm_ctx_t *ctx, uint32_t page, uint32_t tseq)
@@ -153,16 +169,8 @@ static bool tseq_accept(dsm_ctx_t *ctx, uint32_t page, uint32_t tseq)
         return false;
     }
 
-    bool accept;
     dsm_mem_stripe_lock(&ctx->mem, page);
-    if (tseq <= ctx->mem.local[page].tseq_seen) {
-        atomic_fetch_add_explicit(&ctx->ctr.tseq_discarded, 1,
-                                  memory_order_relaxed);
-        accept = false;
-    } else {
-        ctx->mem.local[page].tseq_seen = tseq;
-        accept = true;
-    }
+    bool accept = tseq_accept_locked(ctx, page, tseq);
     dsm_mem_stripe_unlock(&ctx->mem, page);
     return accept;
 }
@@ -205,17 +213,6 @@ static void home_remember(dsm_ctx_t *ctx, uint32_t page, uint32_t home)
     pthread_mutex_lock(&ctx->msi.dir_mu);
     ctx->msi.home_map[page] = home;
     pthread_mutex_unlock(&ctx->msi.dir_mu);
-}
-
-/* Resuelve el home vigente y deja el anterior en 'prev'. */
-static uint32_t home_resolve(dsm_ctx_t *ctx, uint32_t page, uint32_t *prev)
-{
-    uint32_t previous = home_known(ctx, page);
-    uint32_t home = ring_home_of(ctx, page);
-
-    if (home != previous) home_remember(ctx, page, home);
-    if (prev) *prev = previous;
-    return home;
 }
 
 /* --- Consultas sobre el contenido local --- */
@@ -289,23 +286,29 @@ static bool page_can_serve(dsm_ctx_t *ctx, uint32_t page, void *buf)
 
     dsm_mem_stripe_lock(&ctx->mem, page);
     state = ctx->mem.local[page].state;
-    if (state == DSM_PAGE_M || state == DSM_PAGE_S) {
+    if (state == DSM_PAGE_M) {
+        /* Cerrar escritura antes de copiar impide que otro hilo modifique la
+         * página mientras se lee su contenido para servir o traspasar. */
+        if (dsm_mem_set_prot(&ctx->mem, page, PROT_READ) == DSM_OK) {
+            ctx->mem.local[page].state = DSM_PAGE_S;
+            memcpy(buf, dsm_mem_page_ptr(&ctx->mem, page), ctx->mem.page_size);
+            copied = true;
+        }
+    } else if (state == DSM_PAGE_S) {
         memcpy(buf, dsm_mem_page_ptr(&ctx->mem, page), ctx->mem.page_size);
         copied = true;
     }
     dsm_mem_stripe_unlock(&ctx->mem, page);
 
-    if (state == DSM_PAGE_M) return true;
-
-    if (!copied) {
-        dir_entry_t entry = dir_snapshot(ctx, page);
-        if (entry.state == DSM_DIR_MODIFIED &&
-            entry.owner != ctx->memb.self_slot &&
-            owner_alive(ctx, entry.owner)) {
-            return false;
-        }
-    }
+    if (state == DSM_PAGE_M && !copied) return false;
     if (copied) return true;
+
+    dir_entry_t entry = dir_snapshot(ctx, page);
+    if (entry.state == DSM_DIR_MODIFIED &&
+        entry.owner != ctx->memb.self_slot &&
+        owner_alive(ctx, entry.owner)) {
+        return false;
+    }
 
     return dsm_mem_backing_load(&ctx->mem, page, buf) == DSM_OK;
 }
@@ -571,13 +574,17 @@ static int page_apply(dsm_ctx_t *ctx, uint32_t page, dsm_page_state_t state,
         page_done_broadcast(ctx, page);
         return DSM_ERR_PROTO;
     }
-    if (!tseq_accept(ctx, page, tseq)) {
+
+    /* La comprobación de tseq y la instalación de datos/permisos comparten la
+     * misma sección crítica de franja para impedir que un INVALIDATE o
+     * DOWNGRADE concurrente quede entre ambas. */
+    dsm_mem_stripe_lock(&ctx->mem, page);
+    if (!tseq_accept_locked(ctx, page, tseq)) {
         /* Una respuesta antigua no debe dejar la página pendiente para
          * siempre: el hilo que la esperaba volvería a fallar y encontraría
          * IS_PEND/IM_PEND/SM_PEND en cada reintento, mientras el home ya la
          * considera concedida. Solo se descarta el estado pendiente; una
          * copia S/M válida con una secuencia mayor se conserva intacta. */
-        dsm_mem_stripe_lock(&ctx->mem, page);
         uint8_t pending = ctx->mem.local[page].state;
         if (pending == DSM_PAGE_IS_PEND || pending == DSM_PAGE_IM_PEND ||
             pending == DSM_PAGE_SM_PEND) {
@@ -589,7 +596,6 @@ static int page_apply(dsm_ctx_t *ctx, uint32_t page, dsm_page_state_t state,
         return DSM_OK;
     }
 
-    dsm_mem_stripe_lock(&ctx->mem, page);
     if (require_pending) {
         uint8_t current = ctx->mem.local[page].state;
         bool pending = current == DSM_PAGE_IS_PEND ||
@@ -1183,16 +1189,29 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
         /* Antes de copiar, cerrar escritura impide que un hilo pierda el
          * valor que debe entregar al degradarse de M a S. */
         dsm_mem_stripe_lock(&ctx->mem, page);
-        if (dsm_mem_set_prot(&ctx->mem, page, PROT_READ) != DSM_OK) {
+        uint8_t lstate = ctx->mem.local[page].state;
+        if (lstate == DSM_PAGE_M || lstate == DSM_PAGE_S ||
+            lstate == DSM_PAGE_SM_PEND) {
+            if (dsm_mem_set_prot(&ctx->mem, page, PROT_READ) != DSM_OK) {
+                dsm_mem_stripe_unlock(&ctx->mem, page);
+                free(data);
+                result = DSM_ERR_MEM;
+                goto out;
+            }
+            memcpy(data, dsm_mem_page_ptr(&ctx->mem, page),
+                   ctx->mem.page_size);
+            if (lstate == DSM_PAGE_M) {
+                ctx->mem.local[page].state = DSM_PAGE_S;
+            }
             dsm_mem_stripe_unlock(&ctx->mem, page);
-            free(data);
-            result = DSM_ERR_MEM;
-            goto out;
+        } else {
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+            if (dsm_mem_backing_load(&ctx->mem, page, data) != DSM_OK) {
+                free(data);
+                result = DSM_ERR_BUSY;
+                goto out;
+            }
         }
-        memcpy(data, dsm_mem_page_ptr(&ctx->mem, page),
-               ctx->mem.page_size);
-        ctx->mem.local[page].state = DSM_PAGE_S;
-        dsm_mem_stripe_unlock(&ctx->mem, page);
     } else if (!page_can_serve(ctx, page, data)) {
         /* Página sin copia viva ni respaldo utilizable: el home la recupera de
          * un par que todavía la conserve o la sirve en ceros si nunca se
@@ -1206,6 +1225,7 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
         }
     }
 
+    uint32_t grant_tseq = 0;
     if (write) {
         /* Conserva primero una copia propia del contenido y acumula su
          * delta de paridad. Las copias remotas viejas se invalidan antes
@@ -1223,18 +1243,20 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
             goto out;
         }
 
+        grant_tseq = dir_tseq_next(ctx, page);
         int rc = page_apply(ctx, page, DSM_PAGE_M,
                             data, ctx->mem.page_size,
-                            dir_tseq_next(ctx, page), true);
+                            grant_tseq, true);
         free(data);
         if (rc != DSM_OK) {
             result = rc;
             goto out;
         }
     } else {
+        uint32_t read_tseq = dir_tseq_next(ctx, page);
         int rc = page_apply(ctx, page, DSM_PAGE_S,
                             data, ctx->mem.page_size,
-                            dir_tseq_next(ctx, page), true);
+                            read_tseq, true);
         if (rc == DSM_OK) {
             /* En lectura la copia ya quedó aplicada y puede persistirse con
              * seguridad antes de publicar el directorio. El persist incluye
@@ -1257,11 +1279,13 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
         entry.owner = ctx->memb.self_slot;
         memset(entry.copyset, 0, sizeof(entry.copyset));
         copyset_set(&entry, ctx->memb.self_slot);
+        if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = grant_tseq;
     } else {
         /* IS_PEND -> S: el home conserva una copia válida para lectura. */
         /* Downgrade M->S: el dueño entrega la versión y conserva lectura. */
         entry.state = DSM_DIR_SHARED;
         entry.owner = DSM_SLOT_NONE;
+        if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
         /* Se conserva el resto del copyset: una copia de lectura remota que
          * no se invalidó sigue siendo válida y debe poder invalidarse después. */
         copyset_set(&entry, ctx->memb.self_slot);
@@ -1338,8 +1362,20 @@ int msi_init(dsm_ctx_t *ctx)
         goto fail_resources;
     }
 
+    msi->owner_tseq = calloc(msi->cap, sizeof(*msi->owner_tseq));
+    if (!msi->owner_tseq) {
+        free(msi->home_map);
+        msi->home_map = NULL;
+        free(msi->dir);
+        msi->dir = NULL;
+        msi->cap = 0;
+        goto fail_resources;
+    }
+
     msi->page_q = calloc(msi->cap, sizeof(*msi->page_q));
     if (!msi->page_q) {
+        free(msi->owner_tseq);
+        msi->owner_tseq = NULL;
         free(msi->home_map);
         msi->home_map = NULL;
         free(msi->dir);
@@ -1352,6 +1388,8 @@ int msi_init(dsm_ctx_t *ctx)
     if (!msi->txn_q) {
         free(msi->page_q);
         msi->page_q = NULL;
+        free(msi->owner_tseq);
+        msi->owner_tseq = NULL;
         free(msi->home_map);
         msi->home_map = NULL;
         free(msi->dir);
@@ -1369,6 +1407,8 @@ int msi_init(dsm_ctx_t *ctx)
             msi->txn_q = NULL;
             free(msi->page_q);
             msi->page_q = NULL;
+            free(msi->owner_tseq);
+            msi->owner_tseq = NULL;
             free(msi->home_map);
             msi->home_map = NULL;
             free(msi->dir);
@@ -1422,6 +1462,8 @@ void msi_destroy(dsm_ctx_t *ctx)
     }
     free(ctx->msi.txn_q);
     ctx->msi.txn_q = NULL;
+    free(ctx->msi.owner_tseq);
+    ctx->msi.owner_tseq = NULL;
     free(ctx->msi.home_map);
     ctx->msi.home_map = NULL;
     free(ctx->msi.dir);
@@ -1437,6 +1479,16 @@ void msi_destroy(dsm_ctx_t *ctx)
 }
 
 /* --- Fallo local --- */
+
+static void page_restore_pending(dsm_ctx_t *ctx, uint32_t page, uint8_t prev_state)
+{
+    dsm_mem_stripe_lock(&ctx->mem, page);
+    int prot = (prev_state == DSM_PAGE_S) ? PROT_READ : PROT_NONE;
+    (void)dsm_mem_set_prot(&ctx->mem, page, prot);
+    ctx->mem.local[page].state = (prev_state == DSM_PAGE_S) ? DSM_PAGE_S : DSM_PAGE_I;
+    dsm_mem_stripe_unlock(&ctx->mem, page);
+    page_done_broadcast(ctx, page);
+}
 
 int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
 {
@@ -1471,46 +1523,10 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
         if (wrc != DSM_OK) return wrc;
     }
 
-    uint32_t previous = DSM_SLOT_NONE;
-    uint32_t home = home_resolve(ctx, page, &previous);
-
-    /* Un home distinto del conocido reinicia la secuencia de transacciones:
-     * sin esto, la primera respuesta del nuevo home (tseq bajo) se
-     * descartaria por antigua y la página quedaria sin servicio. */
-    if (previous != DSM_SLOT_NONE && previous != home) {
-        dsm_mem_stripe_lock(&ctx->mem, page);
-        ctx->mem.local[page].tseq_seen = 0;
-        dsm_mem_stripe_unlock(&ctx->mem, page);
-    }
-
-    /* Si el anillo le quitó la página a este nodo, el contenido se entrega al
-     * nuevo home antes de soltar la copia local. Un traspaso fallido deja la
-     * copia intacta y el fallo sigue el camino normal hacia el nuevo home. */
-    if (home != ctx->memb.self_slot && previous == ctx->memb.self_slot) {
-        uint8_t *moved = malloc(ctx->mem.page_size);
-        if (moved) {
-            bool have = false;
-            dsm_mem_stripe_lock(&ctx->mem, page);
-            uint8_t held = ctx->mem.local[page].state;
-            if (held == DSM_PAGE_S || held == DSM_PAGE_M) {
-                memcpy(moved, dsm_mem_page_ptr(&ctx->mem, page),
-                       ctx->mem.page_size);
-                have = true;
-            }
-            dsm_mem_stripe_unlock(&ctx->mem, page);
-            if (!have) have = dsm_mem_backing_load(&ctx->mem, page, moved) == DSM_OK;
-
-            if (have && home_transfer(ctx, page, home, moved) == DSM_OK) {
-                page_relinquish(ctx, page);
-            }
-            free(moved);
-        }
-    }
-
-    /* La transición a pendiente es atómica con la comprobación del estado:
-     * si otro fallo de esta página ya la dejó pendiente, este hilo no
-     * sobrescribe ese estado ni inicia una segunda petición, evitando respuestas
-     * conflictivas en page_apply. */
+    /* La transición a pendiente ocurre bajo la franja antes de resolver o
+     * recordar el home, de modo que un segundo despachador sobre la misma
+     * página espere en *_PEND y no compita con el traspaso ni el reinicio de
+     * tseq_seen. */
     dsm_mem_stripe_lock(&ctx->mem, page);
     current = ctx->mem.local[page].state;
     if ((!write && (current == DSM_PAGE_S || current == DSM_PAGE_M)) ||
@@ -1526,17 +1542,113 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
         dsm_mem_stripe_unlock(&ctx->mem, page);
         return DSM_ERR_BUSY;
     }
+    uint8_t prev_state = current;
     if (write) {
         ctx->mem.local[page].state =
-            (current == DSM_PAGE_S) ? DSM_PAGE_SM_PEND : DSM_PAGE_IM_PEND;
+            (prev_state == DSM_PAGE_S) ? DSM_PAGE_SM_PEND : DSM_PAGE_IM_PEND;
     } else {
         ctx->mem.local[page].state = DSM_PAGE_IS_PEND;
     }
     dsm_mem_stripe_unlock(&ctx->mem, page);
 
+    uint32_t previous = home_known(ctx, page);
+    uint32_t home = ring_home_of(ctx, page);
+
+    /* Si el anillo le quitó la página a este nodo, se serializa la entrega al
+     * nuevo home antes de soltar la copia local y actualizar home_map. Si un
+     * par vivo conserva la copia M, debe sondearse antes que el respaldo. */
+    if (home != ctx->memb.self_slot && previous == ctx->memb.self_slot) {
+        int acq = home_txn_acquire(ctx, page, NULL, NULL);
+        if (acq != DSM_OK) {
+            page_restore_pending(ctx, page, prev_state);
+            return (acq == DSM_ERR_TIMEOUT) ? DSM_ERR_TIMEOUT : DSM_ERR_AGAIN;
+        }
+
+        previous = home_known(ctx, page);
+        home = ring_home_of(ctx, page);
+        if (home != ctx->memb.self_slot && previous == ctx->memb.self_slot) {
+            uint8_t *moved = malloc(ctx->mem.page_size);
+            if (!moved) {
+                home_txn_release(ctx, page);
+                page_restore_pending(ctx, page, prev_state);
+                return DSM_ERR_MEM;
+            }
+
+            bool have = false;
+            if (prev_state == DSM_PAGE_S) {
+                dsm_mem_stripe_lock(&ctx->mem, page);
+                if (ctx->mem.local[page].state == DSM_PAGE_SM_PEND ||
+                    ctx->mem.local[page].state == DSM_PAGE_IS_PEND ||
+                    ctx->mem.local[page].state == DSM_PAGE_S) {
+                    memcpy(moved, dsm_mem_page_ptr(&ctx->mem, page),
+                           ctx->mem.page_size);
+                    have = true;
+                }
+                dsm_mem_stripe_unlock(&ctx->mem, page);
+            }
+            if (!have) {
+                dir_entry_t dir_e = dir_snapshot(ctx, page);
+                if (dir_e.state == DSM_DIR_MODIFIED &&
+                    dir_e.owner != DSM_SLOT_NONE &&
+                    dir_e.owner != ctx->memb.self_slot &&
+                    owner_alive(ctx, dir_e.owner)) {
+                    uint16_t pstatus = DSM_ST_OK;
+                    uint32_t prx_len = ctx->mem.page_size;
+                    int prc = dsm_net_rpc(ctx, dir_e.owner, MSG_PAGE_REQUEST,
+                                          page, dir_e.tseq, DSM_ACCESS_READ,
+                                          DSM_FLAG_PROBE | DSM_FLAG_WANT_DATA,
+                                          NULL, 0, &pstatus, moved, &prx_len);
+                    if (prc == DSM_OK && pstatus == DSM_ST_OK &&
+                        prx_len == ctx->mem.page_size) {
+                        have = true;
+                    } else if (prc == DSM_OK && pstatus == DSM_ST_BAD_STATE) {
+                        have = (dsm_mem_backing_load(&ctx->mem, page, moved) == DSM_OK);
+                    } else {
+                        free(moved);
+                        home_txn_release(ctx, page);
+                        page_restore_pending(ctx, page, prev_state);
+                        return DSM_ERR_AGAIN;
+                    }
+                } else {
+                    have = (dsm_mem_backing_load(&ctx->mem, page, moved) == DSM_OK);
+                }
+            }
+
+            if (have) {
+                int trc = home_transfer(ctx, page, home, moved);
+                free(moved);
+                if (trc != DSM_OK) {
+                    home_txn_release(ctx, page);
+                    page_restore_pending(ctx, page, prev_state);
+                    return DSM_ERR_AGAIN;
+                }
+            } else {
+                free(moved);
+            }
+
+            page_relinquish(ctx, page);
+            home_remember(ctx, page, home);
+            dsm_mem_stripe_lock(&ctx->mem, page);
+            ctx->mem.local[page].tseq_seen = 0;
+            ctx->mem.local[page].state = write ? DSM_PAGE_IM_PEND : DSM_PAGE_IS_PEND;
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+        }
+        home_txn_release(ctx, page);
+    } else if (home != previous) {
+        home_remember(ctx, page, home);
+        if (previous != DSM_SLOT_NONE) {
+            dsm_mem_stripe_lock(&ctx->mem, page);
+            ctx->mem.local[page].tseq_seen = 0;
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+        }
+    }
+
     if (home == ctx->memb.self_slot) {
         int rc = home_local_fault(ctx, page, write);
-        if (rc != DSM_OK) page_invalidate_local(ctx, page);
+        if (rc != DSM_OK) {
+            page_invalidate_local(ctx, page);
+            if (rc == DSM_ERR_BUSY) rc = DSM_ERR_AGAIN;
+        }
         return rc;
     }
 
@@ -1550,11 +1662,16 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
     uint32_t resp_tseq = 0;
     dsm_mem_stripe_lock(&ctx->mem, page);
     uint32_t seen_tseq = ctx->mem.local[page].tseq_seen;
+    uint8_t cur_state = ctx->mem.local[page].state;
     dsm_mem_stripe_unlock(&ctx->mem, page);
+    uint8_t req_flags = DSM_FLAG_WANT_DATA;
+    if (write && cur_state == DSM_PAGE_SM_PEND) {
+        req_flags |= DSM_FLAG_UPGRADE;
+    }
     int rc = dsm_net_rpc_ex(ctx, home, MSG_PAGE_REQUEST, page,
                             seen_tseq,
                             write ? DSM_ACCESS_WRITE : DSM_ACCESS_READ,
-                            DSM_FLAG_WANT_DATA, NULL, 0, &status, rx, &rx_len,
+                            req_flags, NULL, 0, &status, rx, &rx_len,
                             0, &resp_tseq);
     if (ctx->cfg.redundancy && rc == DSM_OK && status == DSM_ST_BUSY) {
         /* El custodio puede estar completando la reconstrucción tras una baja;
@@ -1571,7 +1688,7 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
             rc = dsm_net_rpc_ex(ctx, home, MSG_PAGE_REQUEST, page,
                                 seen_tseq,
                                 write ? DSM_ACCESS_WRITE : DSM_ACCESS_READ,
-                                DSM_FLAG_WANT_DATA, NULL, 0, &status, rx,
+                                req_flags, NULL, 0, &status, rx,
                                 &rx_len, 0, &resp_tseq);
         }
     }
@@ -1579,14 +1696,14 @@ int msi_local_fault(dsm_ctx_t *ctx, fault_slot_t *s)
         rc = page_apply(ctx, page, write ? DSM_PAGE_M : DSM_PAGE_S,
                         rx, rx_len, resp_tseq, true);
     } else if (rc == DSM_OK && status == DSM_ST_BUSY) {
-        page_invalidate_local(ctx, page);
-        rc = DSM_ERR_BUSY;
+        rc = DSM_ERR_AGAIN;
     } else if (rc == DSM_OK && status == DSM_ST_NODE_DOWN) {
         /* El home informó de un dueño remoto muerto en M: error terminal para
          * esta ranura. La página sigue inválida y el despachador no la vuelve a
          * encolar en el mismo estado. */
-        page_invalidate_local(ctx, page);
         rc = DSM_ERR_NODE_DOWN;
+    } else if (rc == DSM_OK && status == DSM_ST_NO_SPACE) {
+        rc = DSM_ERR_NO_SPACE;
     } else if (rc == DSM_OK) {
         rc = DSM_ERR_NET;
     }
@@ -1650,13 +1767,52 @@ static void home_handle_probe(dsm_ctx_t *ctx, const dsm_msg_t *m)
     response.req_id        = m->hdr.req_id;
     response.page_id       = page;
     response.tseq          = dir_tseq_next(ctx, page);
+    response.flags         = DSM_FLAG_PROBE | DSM_FLAG_HAS_DATA;
     response.payload_len   = ctx->mem.page_size;
-    (void)dsm_net_send(ctx, m->hdr.src_slot, &response, data);
+    int send_rc = dsm_net_send(ctx, m->hdr.src_slot, &response, data);
     free(data);
 
-    if (ring_home_of(ctx, page) != ctx->memb.self_slot) {
+    if (send_rc == DSM_OK && ring_home_of(ctx, page) != ctx->memb.self_slot) {
         page_relinquish(ctx, page);
     }
+}
+
+/* Libera en el home todas las copias remotas/locales, su marco de respaldo y
+ * el directorio bajo el turno de la página ya adquirido. */
+static int home_release_page_locked(dsm_ctx_t *ctx, uint32_t page,
+                                    uint32_t keep_slot)
+{
+    uint32_t tseq = dir_tseq_next(ctx, page);
+    dir_entry_t entry = dir_snapshot(ctx, page);
+    entry.tseq = tseq;
+    if (entry.state == DSM_DIR_MODIFIED && entry.owner < MAX_NODES) {
+        copyset_set(&entry, entry.owner);
+    }
+
+    int inv_rc = invalidate_remote_copies(ctx, page, &entry, keep_slot);
+    if (inv_rc != DSM_OK) {
+        return (inv_rc == DSM_ERR_NO_SPACE) ? inv_rc : DSM_ERR_BUSY;
+    }
+
+    if (ctx->cfg.redundancy && dsm_mem_backing_has(&ctx->mem, page)) {
+        uint8_t *zeros = calloc(1, ctx->mem.page_size);
+        if (!zeros) return DSM_ERR_MEM;
+        (void)home_persist_delta(ctx, page, zeros);
+        free(zeros);
+    }
+
+    page_invalidate_local(ctx, page);
+    (void)dsm_mem_backing_drop(&ctx->mem, page);
+
+    pthread_mutex_lock(&ctx->msi.dir_mu);
+    dir_entry_t *e = &ctx->msi.dir[page];
+    e->state = DSM_DIR_UNCACHED;
+    e->owner = DSM_SLOT_NONE;
+    memset(e->copyset, 0, sizeof(e->copyset));
+    e->tseq = tseq;
+    if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
+    pthread_mutex_unlock(&ctx->msi.dir_mu);
+    return DSM_OK;
 }
 
 void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
@@ -1717,6 +1873,24 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
         reserved = true;
     }
 
+    if ((m->hdr.flags & DSM_FLAG_TRANSFER) != 0) {
+        int rel_rc = home_release_page_locked(ctx, page, requester);
+        msg_header_t ack;
+        memset(&ack, 0, sizeof(ack));
+        ack.magic         = DSM_MAGIC;
+        ack.cluster_id    = ctx->cfg.cluster_id;
+        ack.proto_version = DSM_PROTO_VERSION;
+        ack.type          = MSG_WRITEBACK_ACK;
+        ack.src_slot      = ctx->memb.self_slot;
+        ack.dst_slot      = requester;
+        ack.req_id        = m->hdr.req_id;
+        ack.page_id       = page;
+        ack.status        = (rel_rc == DSM_OK) ? DSM_ST_OK
+                          : (rel_rc == DSM_ERR_NO_SPACE ? DSM_ST_NO_SPACE : DSM_ST_BUSY);
+        (void)dsm_net_send(ctx, requester, &ack, NULL);
+        goto out;
+    }
+
 #if defined(DSM_TEST_HOOKS)
     if (busy_test_wait(ctx, page)) {
         goto out;
@@ -1738,6 +1912,9 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
                      entry.owner == requester &&
                      owner_alive(ctx, requester));
 
+    bool send_data = !(write && (m->hdr.flags & DSM_FLAG_UPGRADE) &&
+                       (phantom_owner || copyset_has(&entry, requester)));
+
     bool owner_remote = (entry.state == DSM_DIR_MODIFIED &&
                          entry.owner != DSM_SLOT_NONE &&
                          entry.owner != ctx->memb.self_slot);
@@ -1745,15 +1922,17 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
                         entry.owner == ctx->memb.self_slot);
 
     if (phantom_owner) {
-        data = malloc(ctx->mem.page_size);
-        if (!data) goto out;
-        if (dsm_mem_backing_load(&ctx->mem, page, data) != DSM_OK) {
-            free(data);
-            data = NULL;
-            send_nack(ctx, m, DSM_ST_BUSY);
-            goto out;
+        if (send_data) {
+            data = malloc(ctx->mem.page_size);
+            if (!data) goto out;
+            if (dsm_mem_backing_load(&ctx->mem, page, data) != DSM_OK) {
+                free(data);
+                data = NULL;
+                send_nack(ctx, m, DSM_ST_BUSY);
+                goto out;
+            }
+            data_len = ctx->mem.page_size;
         }
-        data_len = ctx->mem.page_size;
     } else if (entry.state == DSM_DIR_MODIFIED &&
                entry.owner != DSM_SLOT_NONE &&
                entry.owner != ctx->memb.self_slot &&
@@ -1846,17 +2025,31 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
         data = malloc(ctx->mem.page_size);
         if (!data) goto out;
         dsm_mem_stripe_lock(&ctx->mem, page);
-        if (dsm_mem_set_prot(&ctx->mem, page, PROT_READ) != DSM_OK) {
+        uint8_t lstate = ctx->mem.local[page].state;
+        if (lstate == DSM_PAGE_M || lstate == DSM_PAGE_S ||
+            lstate == DSM_PAGE_SM_PEND) {
+            if (dsm_mem_set_prot(&ctx->mem, page, PROT_READ) != DSM_OK) {
+                dsm_mem_stripe_unlock(&ctx->mem, page);
+                free(data);
+                send_nack(ctx, m, DSM_ST_BUSY);
+                goto out;
+            }
+            memcpy(data, dsm_mem_page_ptr(&ctx->mem, page),
+                   ctx->mem.page_size);
+            if (lstate == DSM_PAGE_M) {
+                ctx->mem.local[page].state = DSM_PAGE_S;
+            }
             dsm_mem_stripe_unlock(&ctx->mem, page);
-            free(data);
-            send_nack(ctx, m, DSM_ST_BUSY);
-            goto out;
+            data_len = ctx->mem.page_size;
+        } else {
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+            if (dsm_mem_backing_load(&ctx->mem, page, data) != DSM_OK) {
+                free(data);
+                send_nack(ctx, m, DSM_ST_BUSY);
+                goto out;
+            }
+            data_len = ctx->mem.page_size;
         }
-        memcpy(data, dsm_mem_page_ptr(&ctx->mem, page),
-               ctx->mem.page_size);
-        ctx->mem.local[page].state = DSM_PAGE_S;
-        dsm_mem_stripe_unlock(&ctx->mem, page);
-        data_len = ctx->mem.page_size;
     }
 
     /* El dueño que no pudo entregar la copia queda fuera del copyset; las
@@ -1868,7 +2061,7 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
         copyset_clear(&entry, lost_owner);
     }
 
-    if (!data) {
+    if (!data && send_data) {
         /* La página no está en la vista del home: su contenido sale del marco
          * de respaldo, de un par que todavía lo conserve o de ceros. */
         bool known = true;
@@ -1884,14 +2077,23 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
     }
 
     if (!write) {
+        if (home_persist_delta(ctx, page, data) != DSM_OK) {
+            free(data);
+            send_nack(ctx, m, DSM_ST_NO_SPACE);
+            goto out;
+        }
         uint32_t tseq = dir_tseq_next(ctx, page);
-        (void)page_apply(ctx, page, DSM_PAGE_S, data, data_len, tseq, false);
-        (void)home_persist_delta(ctx, page, data);
+        if (page_apply(ctx, page, DSM_PAGE_S, data, data_len, tseq, false) != DSM_OK) {
+            free(data);
+            send_nack(ctx, m, DSM_ST_BUSY);
+            goto out;
+        }
 
         pthread_mutex_lock(&ctx->msi.dir_mu);
         entry = ctx->msi.dir[page];
         entry.state = DSM_DIR_SHARED;
         entry.owner = DSM_SLOT_NONE;
+        if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
         /* Las copias de lectura de otros nodos siguen siendo válidas y se
          * conservan en el copyset para invalidarlas en la siguiente escritura;
          * si el dueño anterior no entregó copia usable, queda fuera. */
@@ -1926,7 +2128,11 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
      * abortar la concesión. Si la invalidación falla, el respaldo ya quedó
      * actualizado y se descarta la copia local para no volver a servir una
      * versión anterior en el reintento. */
-    (void)home_persist_delta(ctx, page, data);
+    if (data && home_persist_delta(ctx, page, data) != DSM_OK) {
+        free(data);
+        send_nack(ctx, m, DSM_ST_NO_SPACE);
+        goto out;
+    }
 
     /* Antes de conceder M hay que retirar toda copia de lectura, incluso si el
      * contenido salió del respaldo porque el dueño estaba pendiente o perdido:
@@ -1950,6 +2156,7 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
     entry.owner = requester;
     memset(entry.copyset, 0, sizeof(entry.copyset));
     copyset_set(&entry, requester);
+    if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = tseq;
     ctx->msi.dir[page] = entry;
     pthread_mutex_unlock(&ctx->msi.dir_mu);
 
@@ -1965,9 +2172,9 @@ void msi_home_handle_request(dsm_ctx_t *ctx, const dsm_msg_t *m)
     response.page_id = page;
     response.tseq = tseq;
     response.data_version = entry.version;
-    response.flags = data_len ? DSM_FLAG_HAS_DATA : 0;
-    response.payload_len = data_len;
-    (void)dsm_net_send(ctx, requester, &response, data);
+    response.flags = (send_data && data_len) ? DSM_FLAG_HAS_DATA : 0;
+    response.payload_len = send_data ? data_len : 0;
+    (void)dsm_net_send(ctx, requester, &response, send_data ? data : NULL);
     free(data);
 
 out:
@@ -2178,8 +2385,25 @@ void msi_on_writeback(dsm_ctx_t *ctx, const dsm_msg_t *m)
             if (dsm_mem_backing_store(&ctx->mem, page, m->payload) != DSM_OK) {
                 status = DSM_ST_NO_SPACE;
             }
-        } else if (home_persist_delta(ctx, page, m->payload) != DSM_OK) {
-            status = DSM_ST_NO_SPACE;
+        } else {
+            /* Solo el dueño vigente de la concesión M puede persistir un
+             * writeback; un mensaje atrasado de una tenencia previa se rechaza
+             * para no sobreescribir el respaldo ni emitir un delta corrupto. */
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            dir_entry_t entry = ctx->msi.dir[page];
+            uint32_t expected_tseq = ctx->msi.owner_tseq
+                                         ? ctx->msi.owner_tseq[page] : 0;
+            bool valid = (entry.state == DSM_DIR_MODIFIED &&
+                          entry.owner == m->hdr.src_slot &&
+                          m->hdr.tseq != 0 &&
+                          (expected_tseq == 0 || m->hdr.tseq == expected_tseq));
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+
+            if (!valid) {
+                status = DSM_ST_BAD_STATE;
+            } else if (home_persist_delta(ctx, page, m->payload) != DSM_OK) {
+                status = DSM_ST_NO_SPACE;
+            }
         }
 
         home_txn_release(ctx, page);
@@ -2209,42 +2433,68 @@ void msi_on_page_move(dsm_ctx_t *ctx, const dsm_msg_t *m)
 
     uint32_t page = m->hdr.page_id;
     uint16_t status = DSM_ST_OK;
+    bool reserved = (m->hdr.flags & DSM_FLAG_TXN_OWNER) != 0;
 
-    /* El custodio anterior viaja en la cabecera: su secuencia de
-     * transacciones se siembra aqui para que las respuestas de este home
-     * superen el tseq_seen que los demas nodos ya registraron. */
-    pthread_mutex_lock(&ctx->msi.dir_mu);
-    if (m->hdr.tseq != 0 && m->hdr.tseq > ctx->msi.dir[page].tseq) {
-        ctx->msi.dir[page].tseq = m->hdr.tseq;
-    }
-    pthread_mutex_unlock(&ctx->msi.dir_mu);
-    uint32_t tseq = dir_tseq_next(ctx, page);
-
-    if (ring_home_of(ctx, page) != ctx->memb.self_slot) {
-        status = DSM_ST_NOT_HOME;
-    } else if (dsm_mem_backing_store(&ctx->mem, page, m->payload) != DSM_OK) {
-        status = DSM_ST_NO_SPACE;
-    } else {
-        dsm_mem_stripe_lock(&ctx->mem, page);
-        dsm_mem_install_page(&ctx->mem, page, m->payload);
-        (void)dsm_mem_set_prot(&ctx->mem, page, PROT_READ);
-        ctx->mem.local[page].state = DSM_PAGE_S;
-        ctx->mem.local[page].tseq_seen = tseq;
-        dsm_mem_stripe_unlock(&ctx->mem, page);
+    if (!reserved) {
+        if (ring_home_of(ctx, page) != ctx->memb.self_slot) {
+            status = DSM_ST_NOT_HOME;
+        } else {
+            int acq = home_txn_acquire(ctx, page, m, NULL);
+            if (acq == DSM_ERR_AGAIN) {
+                return;
+            }
+            if (acq != DSM_OK) {
+                status = DSM_ST_BUSY;
+            } else {
+                reserved = true;
+            }
+        }
     }
 
-    pthread_mutex_lock(&ctx->msi.dir_mu);
-    dir_entry_t *entry = &ctx->msi.dir[page];
-    ctx->msi.home_map[page] = ctx->memb.self_slot;
-    entry->version++;
-    if (status == DSM_ST_OK) {
-        entry->state = DSM_DIR_SHARED;
-        entry->owner = DSM_SLOT_NONE;
-        memset(entry->copyset, 0, sizeof(entry->copyset));
-        copyset_set(entry, ctx->memb.self_slot);
-        copyset_set(entry, m->hdr.src_slot);
+    if (reserved) {
+        if (ring_home_of(ctx, page) != ctx->memb.self_slot) {
+            status = DSM_ST_NOT_HOME;
+        } else {
+            dir_entry_t cur = dir_snapshot(ctx, page);
+            if (cur.state == DSM_DIR_MODIFIED) {
+                status = DSM_ST_BAD_STATE;
+            } else if (dsm_mem_backing_store(&ctx->mem, page, m->payload) != DSM_OK) {
+                status = DSM_ST_NO_SPACE;
+            } else {
+                /* El custodio anterior viaja en la cabecera: su secuencia de
+                 * transacciones se siembra aquí para que las respuestas de este
+                 * home superen el tseq_seen que los demás nodos registraron. */
+                pthread_mutex_lock(&ctx->msi.dir_mu);
+                if (m->hdr.tseq != 0 && m->hdr.tseq > ctx->msi.dir[page].tseq) {
+                    ctx->msi.dir[page].tseq = m->hdr.tseq;
+                }
+                pthread_mutex_unlock(&ctx->msi.dir_mu);
+                uint32_t tseq = dir_tseq_next(ctx, page);
+
+                dsm_mem_stripe_lock(&ctx->mem, page);
+                dsm_mem_install_page(&ctx->mem, page, m->payload);
+                (void)dsm_mem_set_prot(&ctx->mem, page, PROT_READ);
+                ctx->mem.local[page].state = DSM_PAGE_S;
+                ctx->mem.local[page].tseq_seen = tseq;
+                dsm_mem_stripe_unlock(&ctx->mem, page);
+
+                pthread_mutex_lock(&ctx->msi.dir_mu);
+                dir_entry_t *entry = &ctx->msi.dir[page];
+                ctx->msi.home_map[page] = ctx->memb.self_slot;
+                entry->version++;
+                entry->state = DSM_DIR_SHARED;
+                entry->owner = DSM_SLOT_NONE;
+                if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
+                memset(entry->copyset, 0, sizeof(entry->copyset));
+                copyset_set(entry, ctx->memb.self_slot);
+                copyset_set(entry, m->hdr.src_slot);
+                pthread_mutex_unlock(&ctx->msi.dir_mu);
+            }
+        }
+
+        home_txn_release(ctx, page);
+        page_done_broadcast(ctx, page);
     }
-    pthread_mutex_unlock(&ctx->msi.dir_mu);
 
     msg_header_t ack;
     memset(&ack, 0, sizeof(ack));
@@ -2258,7 +2508,6 @@ void msi_on_page_move(dsm_ctx_t *ctx, const dsm_msg_t *m)
     ack.page_id       = page;
     ack.status        = status;
     (void)dsm_net_send(ctx, m->hdr.src_slot, &ack, NULL);
-    page_done_broadcast(ctx, page);
 }
 
 /* Reasigna las páginas cuyo custodio era el nodo caído. Solo se sirve una copia
@@ -2283,6 +2532,7 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
             dsm_mem_backing_has(&ctx->mem, page)) {
             d->owner = DSM_SLOT_NONE;
             d->state = DSM_DIR_UNCACHED;
+            if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
             memset(d->copyset, 0, sizeof(d->copyset));
             d->version++;
             uint32_t ntseq = d->tseq + 1u;
@@ -2296,9 +2546,18 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
     for (uint32_t page = 0; page < npages; page++) {
         if (home_known(ctx, page) != slot) continue;
 
+        if (home_txn_acquire(ctx, page, NULL, NULL) != DSM_OK) {
+            continue;
+        }
+        if (home_known(ctx, page) != slot) {
+            home_txn_release(ctx, page);
+            continue;
+        }
+
         uint32_t new_home = ring_home_of(ctx, page);
         if (new_home == DSM_SLOT_NONE || new_home >= MAX_NODES ||
             new_home == slot) {
+            home_txn_release(ctx, page);
             continue;
         }
 
@@ -2331,13 +2590,22 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
             if (have) {
                 uint32_t tseq = dir_tseq_next(ctx, page);
                 if (new_home == ctx->memb.self_slot) {
-                    (void)dsm_mem_backing_store(&ctx->mem, page, data);
-                    dsm_mem_stripe_lock(&ctx->mem, page);
-                    dsm_mem_install_page(&ctx->mem, page, data);
-                    (void)dsm_mem_set_prot(&ctx->mem, page, PROT_READ);
-                    ctx->mem.local[page].state = DSM_PAGE_S;
-                    ctx->mem.local[page].tseq_seen = tseq;
-                    dsm_mem_stripe_unlock(&ctx->mem, page);
+                    if (dsm_mem_backing_store(&ctx->mem, page, data) != DSM_OK) {
+                        have = false;
+                        dsm_mem_stripe_lock(&ctx->mem, page);
+                        uint8_t ls = ctx->mem.local[page].state;
+                        dsm_mem_stripe_unlock(&ctx->mem, page);
+                        if (ls == DSM_PAGE_S || ls == DSM_PAGE_M) {
+                            transfer_failed = true;
+                        }
+                    } else {
+                        dsm_mem_stripe_lock(&ctx->mem, page);
+                        dsm_mem_install_page(&ctx->mem, page, data);
+                        (void)dsm_mem_set_prot(&ctx->mem, page, PROT_READ);
+                        ctx->mem.local[page].state = DSM_PAGE_S;
+                        ctx->mem.local[page].tseq_seen = tseq;
+                        dsm_mem_stripe_unlock(&ctx->mem, page);
+                    }
                 } else {
                     uint16_t status = DSM_ST_OK;
                     uint32_t rx_len = 0;
@@ -2346,8 +2614,8 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
                                          data, ctx->mem.page_size, &status,
                                          NULL, &rx_len);
                     if (rc != DSM_OK || status != DSM_ST_OK) {
-                        /* El nuevo home no recibio el contenido, pero la
-                         * copia de este nodo sigue valida: no se destruye. */
+                        /* El nuevo home no recibió el contenido, pero la
+                         * copia de este nodo sigue válida: no se destruye. */
                         have = false;
                         transfer_failed = true;
                     } else {
@@ -2366,54 +2634,64 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
             free(data);
         }
 
-        if (!have && !transfer_failed && new_home == ctx->memb.self_slot) {
-            pthread_mutex_lock(&ctx->msi.dir_mu);
-            bool already_installed =
-                (ctx->msi.home_map[page] == new_home &&
-                 ctx->msi.dir[page].state != DSM_DIR_UNCACHED &&
-                 dsm_mem_backing_has(&ctx->mem, page));
-            pthread_mutex_unlock(&ctx->msi.dir_mu);
-            if (already_installed) {
-                page_done_broadcast(ctx, page);
-                continue;
-            }
-        }
-
-        (void)dir_tseq_next(ctx, page);
-        pthread_mutex_lock(&ctx->msi.dir_mu);
-        dir_entry_t *d = &ctx->msi.dir[page];
-        d->version++;
-        ctx->msi.home_map[page] = new_home;
         if (have) {
+            (void)dir_tseq_next(ctx, page);
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            dir_entry_t *d = &ctx->msi.dir[page];
+            d->version++;
+            ctx->msi.home_map[page] = new_home;
             d->state = DSM_DIR_SHARED;
             d->owner = DSM_SLOT_NONE;
+            if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
+            memset(d->copyset, 0, sizeof(d->copyset));
             copyset_set(d, new_home);
-            if (new_home == ctx->memb.self_slot) {
+            dsm_mem_stripe_lock(&ctx->mem, page);
+            uint8_t ls = ctx->mem.local[page].state;
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+            if (ls == DSM_PAGE_S || ls == DSM_PAGE_M) {
                 copyset_set(d, ctx->memb.self_slot);
             }
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+        } else if (transfer_failed) {
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            ctx->msi.home_map[page] = new_home;
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+            DSM_LOG_WARN("Traspaso de la página %u al slot %u fallo tras "
+                         "la baja del slot %u; se conserva la copia local",
+                         page, new_home, slot);
         } else {
-            d->state = DSM_DIR_UNCACHED;
-            d->owner = DSM_SLOT_NONE;
-            memset(d->copyset, 0, sizeof(d->copyset));
-        }
-        pthread_mutex_unlock(&ctx->msi.dir_mu);
-        page_done_broadcast(ctx, page);
-
-        if (!have) {
-            if (transfer_failed) {
-                /* Un traspaso fallido no destruye la copia local: sigue
-                 * siendo la unica fuente y el nuevo home la recuperara con
-                 * una sonda cuando la necesite. */
-                DSM_LOG_WARN("Traspaso de la página %u al slot %u fallo tras "
-                             "la baja del slot %u; se conserva la copia local",
-                             page, new_home, slot);
-            } else {
-                page_invalidate_local(ctx, page);
+            /* La comprobación de página ya instalada y la limpieza de
+             * directorio/respaldo ocurren bajo dir_mu para no borrar una
+             * entrega concurrente de reconstrucción. */
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            bool already_installed = (new_home == ctx->memb.self_slot) &&
+                ((ctx->msi.home_map[page] == new_home &&
+                  ctx->msi.dir[page].state != DSM_DIR_UNCACHED) ||
+                 dsm_mem_backing_has(&ctx->mem, page));
+            if (!already_installed) {
+                dir_entry_t *d = &ctx->msi.dir[page];
+                uint32_t ntseq = d->tseq + 1u;
+                if (ntseq == 0) ntseq = 1u;
+                d->tseq = ntseq;
+                d->version++;
+                ctx->msi.home_map[page] = new_home;
+                d->state = DSM_DIR_UNCACHED;
+                d->owner = DSM_SLOT_NONE;
+                if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
+                memset(d->copyset, 0, sizeof(d->copyset));
                 (void)dsm_mem_backing_drop(&ctx->mem, page);
+            }
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+
+            if (!already_installed) {
+                page_invalidate_local(ctx, page);
                 DSM_LOG_WARN("Página %u sin copia válida tras la baja del slot %u; "
                              "queda inválida", page, slot);
             }
         }
+
+        home_txn_release(ctx, page);
+        page_done_broadcast(ctx, page);
     }
 }
 
@@ -2428,6 +2706,11 @@ int msi_writeback_page(dsm_ctx_t *ctx, uint32_t page)
     if (!data) return DSM_ERR_MEM;
 
     dsm_mem_stripe_lock(&ctx->mem, page);
+    if (ctx->mem.local[page].state != DSM_PAGE_M) {
+        dsm_mem_stripe_unlock(&ctx->mem, page);
+        free(data);
+        return DSM_OK;
+    }
     memcpy(data, dsm_mem_page_ptr(&ctx->mem, page), ctx->mem.page_size);
     uint32_t seen_tseq = ctx->mem.local[page].tseq_seen;
     dsm_mem_stripe_unlock(&ctx->mem, page);
@@ -2444,6 +2727,24 @@ int msi_writeback_page(dsm_ctx_t *ctx, uint32_t page)
             return (acq == DSM_ERR_TIMEOUT) ? DSM_ERR_TIMEOUT : DSM_ERR_BUSY;
         }
 
+        dsm_mem_stripe_lock(&ctx->mem, page);
+        if (ctx->mem.local[page].state != DSM_PAGE_M) {
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+            home_txn_release(ctx, page);
+            free(data);
+            return DSM_OK;
+        }
+        memcpy(data, dsm_mem_page_ptr(&ctx->mem, page), ctx->mem.page_size);
+        dsm_mem_stripe_unlock(&ctx->mem, page);
+
+        dir_entry_t entry = dir_snapshot(ctx, page);
+        if (entry.state == DSM_DIR_MODIFIED &&
+            entry.owner != ctx->memb.self_slot) {
+            home_txn_release(ctx, page);
+            free(data);
+            return DSM_OK;
+        }
+
         rc = home_persist_delta(ctx, page, data);
 
         home_txn_release(ctx, page);
@@ -2456,7 +2757,14 @@ int msi_writeback_page(dsm_ctx_t *ctx, uint32_t page)
                          DSM_FLAG_HAS_DATA, data, ctx->mem.page_size,
                          &status, NULL, &rx_len);
         if (rc == DSM_OK && status != DSM_ST_OK) {
-            rc = DSM_ERR_NET;
+            if (status == DSM_ST_BAD_STATE) {
+                dsm_mem_stripe_lock(&ctx->mem, page);
+                bool still_m = (ctx->mem.local[page].state == DSM_PAGE_M);
+                dsm_mem_stripe_unlock(&ctx->mem, page);
+                rc = still_m ? DSM_ERR_NET : DSM_OK;
+            } else {
+                rc = DSM_ERR_NET;
+            }
         }
     }
 
@@ -2481,45 +2789,53 @@ int msi_release_page(dsm_ctx_t *ctx, uint32_t page)
         return DSM_ERR_BUSY;
     }
 
-    if (state == DSM_PAGE_M) {
-        int rc = msi_writeback_page(ctx, page);
-        if (rc != DSM_OK) return rc;
-    }
+    for (uint32_t attempt = 0; attempt < 4u; attempt++) {
+        uint32_t home = ring_home_of(ctx, page);
+        if (home == DSM_SLOT_NONE || home == ctx->memb.self_slot) {
+            int acq = home_txn_acquire(ctx, page, NULL, NULL);
+            if (acq != DSM_OK) {
+                return (acq == DSM_ERR_TIMEOUT) ? DSM_ERR_TIMEOUT : DSM_ERR_BUSY;
+            }
 
-    if (ring_home_of(ctx, page) == ctx->memb.self_slot) {
-        /* Antes de olvidar el copyset hay que retirar las copias remotas: si
-         * quedaran vivas, una reserva posterior del mismo rango las leería
-         * como contenido vigente. El intento es acotado por el plazo de
-         * acuses y omite los slots muertos. */
-        uint32_t tseq = dir_tseq_next(ctx, page);
-        dir_entry_t entry = dir_snapshot(ctx, page);
-        entry.tseq = tseq;
+            home = ring_home_of(ctx, page);
+            if (home != DSM_SLOT_NONE && home != ctx->memb.self_slot) {
+                home_txn_release(ctx, page);
+                continue;
+            }
 
-        int inv_rc = invalidate_remote_copies(ctx, page, &entry,
-                                              ctx->memb.self_slot);
-        if (inv_rc != DSM_OK) {
-            /* La entrada conserva su copyset y su secuencia ya avanzó: una
-             * próxima concesión de escritura volverá a intentar invalidar.
-             * La página no se libera, así que page_pull no puede adoptar una
-             * copia vieja como si fuera el contenido de un rango nuevo. */
+            dsm_mem_stripe_lock(&ctx->mem, page);
+            state = ctx->mem.local[page].state;
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+            if (state == DSM_PAGE_IS_PEND || state == DSM_PAGE_IM_PEND ||
+                state == DSM_PAGE_SM_PEND) {
+                home_txn_release(ctx, page);
+                return DSM_ERR_BUSY;
+            }
+
+            int rel_rc = home_release_page_locked(ctx, page, ctx->memb.self_slot);
+            home_txn_release(ctx, page);
             page_done_broadcast(ctx, page);
-            return (inv_rc == DSM_ERR_NO_SPACE) ? inv_rc : DSM_ERR_BUSY;
+            return rel_rc;
         }
 
-        /* El home es este nodo: la copia deja de existir, pero el respaldo
-         * conserva el contenido para la próxima reserva. */
-        pthread_mutex_lock(&ctx->msi.dir_mu);
-        dir_entry_t *e = &ctx->msi.dir[page];
-        e->state  = DSM_DIR_UNCACHED;
-        e->owner  = DSM_SLOT_NONE;
-        memset(e->copyset, 0, sizeof(e->copyset));
-        e->tseq = tseq;
-        pthread_mutex_unlock(&ctx->msi.dir_mu);
+        uint16_t status = DSM_ST_OK;
+        uint32_t rx_len = 0;
+        int rc = dsm_net_rpc(ctx, home, MSG_PAGE_REQUEST, page, 0,
+                             DSM_ACCESS_WRITE, DSM_FLAG_TRANSFER,
+                             NULL, 0, &status, NULL, &rx_len);
+        if (rc == DSM_OK && status == DSM_ST_NOT_HOME) {
+            continue;
+        }
+        if (rc == DSM_OK && status == DSM_ST_OK) {
+            page_invalidate_local(ctx, page);
+            return DSM_OK;
+        }
+        if (rc == DSM_OK && status == DSM_ST_NO_SPACE) return DSM_ERR_NO_SPACE;
+        if (rc == DSM_OK && status == DSM_ST_BUSY) return DSM_ERR_BUSY;
+        return (rc != DSM_OK) ? rc : DSM_ERR_NET;
     }
-    /* La página volvió a un estado estable: despertar a los esperadores de la
-     * cola para que reintenten sobre el directorio ya publicado. */
-    page_done_broadcast(ctx, page);
-    return DSM_OK;
+
+    return DSM_ERR_BUSY;
 }
 
 void msi_counters(dsm_ctx_t *ctx, uint64_t *out_m, uint64_t *out_s, uint64_t *out_i)
