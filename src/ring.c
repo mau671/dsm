@@ -62,6 +62,20 @@ static bool ring_slot_live(const dsm_membership_t *m, uint32_t slot)
     return !m->nodes[slot].is_client && m->nodes[slot].mem_pages > 0;
 }
 
+/* Ranura participante cuando se reconstruye la vista previa a una baja:
+ * conserva la ranura recién cerrada mientras conserve identidad y memoria. */
+static bool ring_slot_included(const dsm_membership_t *m, uint32_t slot,
+                               uint32_t include_slot)
+{
+    if (ring_slot_live(m, slot)) return true;
+    if (slot == include_slot && slot < MAX_NODES) {
+        return !m->nodes[slot].is_client && m->nodes[slot].mem_pages > 0 &&
+               (m->nodes[slot].state == DSM_NODE_DEAD ||
+                (m->present[slot / 8] & (uint8_t)(1u << (slot % 8))) != 0);
+    }
+    return false;
+}
+
 /* Arreglo auxiliar de pares (posición, ranura) para ordenar juntos */
 typedef struct {
     uint64_t pos;
@@ -100,14 +114,15 @@ static uint64_t ring_membership_sig(const dsm_membership_t *m)
     return sig;
 }
 
-int ring_build(dsm_ring_t *r, dsm_membership_t *m)
+static int ring_build_internal(dsm_ring_t *r, const dsm_membership_t *m,
+                               uint32_t include_slot, bool log_empty)
 {
     if (!r || !m) return DSM_ERR_INVALID;
 
     uint32_t total = 0;
     uint32_t nslots = 0;
     for (uint32_t s = 0; s < MAX_NODES; s++) {
-        if (ring_slot_live(m, s)) {
+        if (ring_slot_included(m, s, include_slot)) {
             total += ring_node_vnodes(m, s);
             nslots++;
         }
@@ -121,8 +136,10 @@ int ring_build(dsm_ring_t *r, dsm_membership_t *m)
         r->built  = false;
         r->epoch = m->epoch;
         r->sig   = ring_membership_sig(m);
-        DSM_LOG_ERR("El anillo no tiene ningun nodo con memoria: se necesita "
-                    "al menos un nodo que aporte paginas");
+        if (log_empty) {
+            DSM_LOG_ERR("El anillo no tiene ningun nodo con memoria: se necesita "
+                        "al menos un nodo que aporte paginas");
+        }
         return DSM_ERR_NO_SPACE;
     }
 
@@ -131,7 +148,7 @@ int ring_build(dsm_ring_t *r, dsm_membership_t *m)
 
     uint32_t k = 0;
     for (uint32_t s = 0; s < MAX_NODES; s++) {
-        if (!ring_slot_live(m, s)) continue;
+        if (!ring_slot_included(m, s, include_slot)) continue;
         uint32_t vnodes = ring_node_vnodes(m, s);
         for (uint32_t v = 0; v < vnodes; v++) {
             pairs[k].pos  = ring_vnode_pos(m->nodes[s].uuid, v);
@@ -172,6 +189,21 @@ int ring_build(dsm_ring_t *r, dsm_membership_t *m)
     return DSM_OK;
 }
 
+int ring_build(dsm_ring_t *r, dsm_membership_t *m)
+{
+    return ring_build_internal(r, m, DSM_SLOT_NONE, true);
+}
+
+int ring_build_with_slot(dsm_ctx_t *ctx, dsm_ring_t *r, uint32_t include_slot)
+{
+    if (!ctx || !r) return DSM_ERR_INVALID;
+    dsm_membership_t *m = &ctx->memb;
+    pthread_rwlock_rdlock(&m->rw);
+    int rc = ring_build_internal(r, m, include_slot, false);
+    pthread_rwlock_unlock(&m->rw);
+    return rc;
+}
+
 void ring_free(dsm_ring_t *r)
 {
     if (!r) return;
@@ -202,13 +234,12 @@ static uint32_t ring_lookup(const dsm_ring_t *r, uint64_t pos)
     return (lo == r->n) ? 0 : lo;
 }
 
-/* Selecciona el custodio de page_id. Con redundancia activa aplica antiafinidad
- * por franja para que las K páginas de datos de una misma franja queden en
- * ranuras distintas mientras existan suficientes nodos vivos. */
-static uint32_t ring_lookup_home(const dsm_ctx_t *ctx, uint32_t page_id)
+/* Selecciona el custodio de page_id sobre un anillo dado. Con redundancia activa
+ * aplica antiafinidad por franja para que las K páginas de datos de una misma
+ * franja queden en ranuras distintas mientras existan suficientes nodos vivos. */
+uint32_t ring_home_of_in(const dsm_ctx_t *ctx, const dsm_ring_t *r, uint32_t page_id)
 {
-    const dsm_ring_t *r = &ctx->ring;
-    if (!r->built || r->n == 0) {
+    if (!ctx || !r || !r->built || r->n == 0) {
         return DSM_SLOT_NONE;
     }
     if (!ctx->cfg.redundancy || r->nslots < 2u) {
@@ -246,6 +277,11 @@ static uint32_t ring_lookup_home(const dsm_ctx_t *ctx, uint32_t page_id)
         used[j] = chosen;
     }
     return used[pos];
+}
+
+static uint32_t ring_lookup_home(const dsm_ctx_t *ctx, uint32_t page_id)
+{
+    return ring_home_of_in(ctx, &ctx->ring, page_id);
 }
 
 /* Ranura de respaldo cuando el anillo no se puede construir. Prefiere la

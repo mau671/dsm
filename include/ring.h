@@ -38,7 +38,9 @@ static inline uint64_t fmix64(uint64_t k)
 
 uint64_t ring_vnode_pos(const uint8_t uuid[16], uint32_t idx);
 int      ring_build(dsm_ring_t *r, dsm_membership_t *m);
+int      ring_build_with_slot(dsm_ctx_t *ctx, dsm_ring_t *r, uint32_t include_slot);
 void     ring_free(dsm_ring_t *r);
 uint32_t ring_home_of(dsm_ctx_t *ctx, uint32_t page_id);
+uint32_t ring_home_of_in(const dsm_ctx_t *ctx, const dsm_ring_t *r, uint32_t page_id);
 
 #endif /* DSM_RING_H */

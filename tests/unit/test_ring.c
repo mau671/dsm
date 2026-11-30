@@ -212,6 +212,46 @@ static int test_ring_rebuild_on_epoch(void)
     return 0;
 }
 
+/* El anillo previo a una baja conserva la ranura muerta mientras mantenga
+ * identidad y memoria, produciendo el mismo reparto que antes de la caída. */
+static int test_ring_build_with_dead_slot(void)
+{
+    dsm_ctx_t ctx;
+    ring_test_ctx_init(&ctx, 0);
+
+    ring_test_add_node(&ctx, 0, 256ULL << 20);
+    ring_test_add_node(&ctx, 1, 256ULL << 20);
+    ring_test_add_node(&ctx, 2, 256ULL << 20);
+
+    const uint32_t pages = 4096u;
+    uint32_t before[4096];
+    for (uint32_t p = 0; p < pages; p++) {
+        before[p] = ring_home_of(&ctx, p);
+    }
+
+    ctx.memb.nodes[2].state = DSM_NODE_DEAD;
+    ctx.memb.present[0] &= (uint8_t)~(1u << 2);
+    ctx.memb.epoch++;
+
+    for (uint32_t p = 0; p < pages; p++) {
+        CHECK(ring_home_of(&ctx, p) != 2u);
+    }
+
+    dsm_ring_t pre;
+    memset(&pre, 0, sizeof(pre));
+    REQUIRE(ring_build_with_slot(&ctx, &pre, 2u) == DSM_OK);
+    CHECK(pre.built == true);
+    CHECK(pre.nslots == 3u);
+
+    for (uint32_t p = 0; p < pages; p++) {
+        CHECK(ring_home_of_in(&ctx, &pre, p) == before[p]);
+    }
+
+    ring_free(&pre);
+    ring_test_ctx_destroy(&ctx);
+    return 0;
+}
+
 int main(void)
 {
     printf("=== Test Suite: Ring ===\n");
@@ -219,6 +259,7 @@ int main(void)
     RUN_TEST(test_ring_proportional_to_memory);
     RUN_TEST(test_ring_minimal_remap);
     RUN_TEST(test_ring_rebuild_on_epoch);
+    RUN_TEST(test_ring_build_with_dead_slot);
 
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;

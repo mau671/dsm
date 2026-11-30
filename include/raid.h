@@ -41,8 +41,12 @@ typedef struct {
     uint32_t data_slot[DSM_RAID_MAX_K];
     uint32_t parity_slot;
     uint32_t version;
+    uint16_t rebuild_wait_slot;
+    uint16_t rebuild_dead_slot;
     uint8_t  state;
     uint8_t  parity_frame_valid;
+    uint8_t  write_in_flight;
+    uint8_t  rebuild_needed;
 } stripe_rt_t;
 
 typedef struct {
@@ -78,6 +82,12 @@ typedef struct {
     uint32_t          rebuild_slot;
     bool              rebuild_active;
     bool              rebuild_pending;
+    bool              rebuild_scan_needed;
+    uint32_t          rebuild_queue[MAX_NODES];
+    uint32_t          rebuild_qhead;
+    uint32_t          rebuild_qtail;
+    uint32_t          rebuild_qlen;
+    uint8_t           rebuild_marked[MAX_NODES / 8];
     raid_pending_t    pending[DSM_RAID_PENDING_MAX];
 } dsm_raid_t;
 
