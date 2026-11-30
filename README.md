@@ -60,9 +60,9 @@ DSM_NODE_MODE=node   ./build/bin/release/dsm dsm.conf     # nodo (por defecto)
 DSM_NODE_MODE=client ./build/bin/release/filtro_video ...  # cliente
 ```
 
-Las aplicaciones de prueba se ejecutan siempre como cliente, de modo que lanzarlas no
-agrega un nodo a la membresía. En `dsmctl nodes` aparecen en una fila aparte, marcadas como
-`(cliente)`, y no suman al total de nodos ni a la memoria del clúster.
+Las aplicaciones de carga (`filtro_video`, `juego_vida`, `matmul`) se ejecutan siempre como
+cliente, de modo que lanzarlas no agrega un nodo a la membresía. En `dsmctl nodes` aparecen
+con el rol `cliente` y no suman al total de nodos ni a la memoria del clúster.
 
 ## Cómo funciona
 
@@ -146,12 +146,13 @@ celda contra el que se ejecutó sobre DSM.
 
 # Paridad: tres nodos que custodian y un productor cliente
 ./build/bin/release/demo raid hold dsm.conf
-./build/bin/release/demo raid produce dsm.conf 24 3
+DSM_NODE_MODE=client ./build/bin/release/demo raid produce dsm.conf 24 3
 ```
 
-Los roles `dist coord` y `raid produce` leen órdenes por la entrada estándar; las pruebas de
-extremo a extremo los controlan así. `raid hold` mantiene el proceso vivo como custodio y
-`raid produce` termina tras sincronizar y verificar el patrón.
+Los roles `dist coord`, `dist worker`, `raid hold` y `msi a`/`msi b` leen órdenes por la
+entrada estándar; las pruebas de extremo a extremo los controlan así. `raid hold` mantiene el
+proceso vivo como custodio y atiende lecturas de verificación, mientras que `raid produce` se
+ejecuta como cliente y termina tras sincronizar y verificar el patrón.
 
 ### Escribir una aplicación
 
@@ -198,6 +199,8 @@ int main(void)
 ./build/bin/release/dsmctl dir 0 16       # directorio global con copyset y franja
 ./build/bin/release/dsmctl alloc          # bloques reservados
 ./build/bin/release/dsmctl html /tmp/html # informe HTML en el nodo consultado
+./build/bin/release/dsmctl config         # configuración cargada desde dsm.conf
+./build/bin/release/dsmctl help           # ayuda y opciones (-c, -H, -p)
 ```
 
 ## Compilar y probar
@@ -221,19 +224,20 @@ make test-e2e    # escenarios con procesos reales por la API pública
 
 ```
 include/     cabeceras; dsm.h es la única que una aplicación necesita
-src/         núcleo: config, wire, net, util, discovery, mem, msi, ring, raid, dist, report, sigsegv, sync, worker
+src/         núcleo: dsm, config, wire, net, util, log, discovery, mem, msi, ring, raid, dist, report, sigsegv, sync, worker
 apps/        dsm (nodo), demo, matmul, filtro_video, juego_vida
 tools/       dsmctl y video_pack
 tests/       unit/ y e2e/ (flujo MSI, ejecución distribuida y reconstrucción con paridad)
-docs/        API.md e informes compilados
+docs/        API.md, Aplicaciones_de_prueba.md y documentos compilados en EntregaFinal/
 data/        video y fotografía reales para las aplicaciones de prueba
 ```
 
 ## Documentación
 
-- [API pública](docs/API.md) — firmas, parámetros, errores y estado de cada función.
-- [Aplicaciones de prueba](docs/Aplicaciones_de_prueba.md) — diseño, ejecución y resultados medidos.
-- [Informe del entregable](docs/Entregable02/) — arquitectura, protocolo, coherencia MSI y resultados.
+- [API pública](docs/API.md) — firmas, parámetros, errores, estado y protocolo de red.
+- [Aplicaciones de prueba](docs/Aplicaciones_de_prueba.md) — diseño, dimensionamiento de memoria y ejecución multinodo.
+- [Informe técnico final](docs/EntregaFinal/SO-P1-EntregaFinal-MauricioGonzalezPrendas-SamuelDuranMaroto.pdf) — arquitectura, protocolo, coherencia MSI, paridad RAID y validación.
+- [Manual de usuario](docs/EntregaFinal/ManualDeUsuario.pdf) — instalación, configuración, operación y diagnóstico con `dsmctl`.
 
 ## Requisitos
 
