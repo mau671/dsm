@@ -40,6 +40,8 @@ static int parse_u64(const char *val_str, uint64_t *out)
     }
     char *endptr = NULL;
     errno = 0;
+    /* Base 0: admite hexadecimal (0x) y octal implícito (0), igual que la
+     * documentación del archivo de configuración. */
     unsigned long long v = strtoull(val_str, &endptr, 0);
     if (errno != 0 || endptr == val_str) {
         return -1;
@@ -153,6 +155,18 @@ static int parse_bool(const char *val_str, bool *out)
         return 0;
     }
     return -1;
+}
+
+/* Niveles admitidos por src/log.c. Un valor desconocido no debe aceptarse en
+ * silencio: el nodo arrancaría con INFO aunque el archivo pida otra cosa. */
+static bool log_level_valid(const char *val_str)
+{
+    if (!val_str) return false;
+    return strcasecmp(val_str, "ERROR") == 0 ||
+           strcasecmp(val_str, "WARN")  == 0 ||
+           strcasecmp(val_str, "INFO")  == 0 ||
+           strcasecmp(val_str, "DEBUG") == 0 ||
+           strcasecmp(val_str, "TRACE") == 0;
 }
 
 /* Parsea una dirección IPv4 y la devuelve en orden de host. */
@@ -342,10 +356,15 @@ int config_load(dsm_config_t *cfg, const char *path)
             *line_end = '\0';
         }
 
-        /* Descartar comentarios en la linea (#) */
-        char *comment = strchr(cursor, '#');
-        if (comment) {
-            *comment = '\0';
+        /* Descartar comentarios en la linea (#). Un '#' dentro de un valor
+         * (por ejemplo una ruta /tmp/a#b) no abre comentario: solo lo hace al
+         * inicio de la linea o tras un espacio. */
+        for (char *p = cursor; *p; p++) {
+            if (*p != '#') continue;
+            if (p == cursor || isspace((unsigned char)p[-1])) {
+                *p = '\0';
+                break;
+            }
         }
 
         char *trimmed = trim_whitespace(cursor);
@@ -473,8 +492,14 @@ int config_load(dsm_config_t *cfg, const char *path)
             }
         } else if (strcasecmp(key, "DSM_LOG_LEVEL") == 0 || strcasecmp(key, "LOG_LEVEL") == 0) {
             mask = KEY_LOG_LEVEL;
-            strncpy(cfg->log_level, val, sizeof(cfg->log_level) - 1);
-            dsm_log_set_level(dsm_log_level_from_str(val));
+            if (strlen(val) >= sizeof(cfg->log_level) ||
+                !log_level_valid(val)) {
+                parse_err = -1;
+            }
+            if (parse_err == 0) {
+                snprintf(cfg->log_level, sizeof(cfg->log_level), "%s", val);
+                dsm_log_set_level(dsm_log_level_from_str(val));
+            }
         } else {
             DSM_LOG_ERR("Clave de configuración desconocida en %s:%d: '%s'", path, line_num, key);
             free(raw_buf);

@@ -158,6 +158,16 @@ int dsm_wire_validate(const msg_header_t *hdr, const uint8_t raw[DSM_HDR_LEN],
     if (calc_crc != hdr->crc32) {
         return DSM_ERR_PROTO;
     }
+
+    /* Los bits de bandera no declarados son internos del nodo (por ejemplo,
+     * el turno ya reservado de una página) y nunca deben llegar por la red:
+     * aceptarlos permitiría saltarse la adquisición de ese turno. */
+    uint8_t known_flags = (uint8_t)(DSM_FLAG_WANT_DATA | DSM_FLAG_HAS_DATA |
+                                    DSM_FLAG_UPGRADE | DSM_FLAG_RETRY |
+                                    DSM_FLAG_PROBE | DSM_FLAG_TRANSFER);
+    if ((uint8_t)(hdr->flags & (uint8_t)~known_flags) != 0) {
+        return DSM_ERR_PROTO;
+    }
     return DSM_OK;
 }
 

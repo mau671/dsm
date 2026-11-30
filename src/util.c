@@ -22,6 +22,14 @@
 #include <sys/types.h>
 #include <limits.h>
 
+/* poll() interpreta un plazo negativo como infinito. Los plazos del sistema
+ * son uint64 y pueden superar INT_MAX; se saturan para que una espera larga
+ * siga siendo finita. */
+static int poll_timeout_ms(uint64_t ms)
+{
+    return (ms > (uint64_t)INT_MAX) ? INT_MAX : (int)ms;
+}
+
 uint64_t mono_ms(void)
 {
     struct timespec ts;
@@ -105,7 +113,7 @@ int dsm_send_full_deadline(int fd, const void *buf, size_t len, uint32_t timeout
             break;
         }
 
-        int timeout_rem = (int)(deadline - now);
+        int timeout_rem = poll_timeout_ms(deadline - now);
         struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
         int pr = poll(&pfd, 1, timeout_rem);
 
@@ -188,7 +196,7 @@ int dsm_read_full_deadline(int fd, void *buf, size_t len, uint32_t timeout_ms)
             return DSM_ERR_TIMEOUT;
         }
 
-        int timeout_rem = (int)(deadline - now);
+        int timeout_rem = poll_timeout_ms(deadline - now);
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, timeout_rem);
 
@@ -270,7 +278,7 @@ int dsm_connect_timeout(const struct sockaddr_in *addr, uint32_t timeout_ms)
         struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
         int pr;
         do {
-            pr = poll(&pfd, 1, (int)timeout_ms);
+            pr = poll(&pfd, 1, poll_timeout_ms(timeout_ms));
         } while (pr < 0 && errno == EINTR);
 
         if (pr == 0) {

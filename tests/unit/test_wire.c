@@ -196,6 +196,13 @@ static int test_header_rejects_bad_magic_and_version(void)
     big.crc32 = dsm_crc32(0, bigraw, DSM_HDR_LEN);
     CHECK(dsm_wire_validate(&big, bigraw, NULL, 0x534F3031) != DSM_OK);
 
+    /* Un bit de bandera reservado para uso interno no viaja por la red. */
+    msg_header_t flagged = ok;
+    flagged.flags = 0x80;
+    uint8_t fraw[DSM_HDR_LEN];
+    dsm_wire_finish(&flagged, fraw, NULL, 0);
+    CHECK(dsm_wire_validate(&flagged, fraw, NULL, 0x534F3031) != DSM_OK);
+
     return 0;
 }
 

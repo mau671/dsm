@@ -1091,6 +1091,7 @@ int sync_unlock(dsm_ctx_t *ctx, uint32_t lock_id)
 static dsm_barrier_dir_t *sync_barrier_slot(dsm_ctx_t *ctx, uint32_t id)
 {
     uint32_t h = (id * UINT32_C(2654435761)) % DSM_BARRIER_SLOTS;
+    dsm_barrier_dir_t *recyclable = NULL;
 
     for (uint32_t i = 0; i < DSM_BARRIER_SLOTS; i++) {
         dsm_barrier_dir_t *b = &ctx->sync.barriers[(h + i) % DSM_BARRIER_SLOTS];
@@ -1104,6 +1105,18 @@ static dsm_barrier_dir_t *sync_barrier_slot(dsm_ctx_t *ctx, uint32_t id)
             b->generation = 1;
             return b;
         }
+        /* Una entrada entre rondas (sin umbral ni arribos) se puede reciclar
+         * para otro identificador en lugar de agotar la tabla. */
+        if (!recyclable && b->threshold == 0 && b->count == 0) {
+            recyclable = b;
+        }
+    }
+    if (recyclable) {
+        memset(recyclable, 0, sizeof(*recyclable));
+        recyclable->used       = 1;
+        recyclable->barrier_id = id;
+        recyclable->generation = 1;
+        return recyclable;
     }
     return NULL;
 }
@@ -1113,6 +1126,9 @@ static int sync_barrier_arrive(dsm_ctx_t *ctx, uint32_t id, uint32_t n,
                                uint32_t src, uint32_t min_gen)
 {
     if (src >= MAX_NODES || n == 0) return DSM_ERR_INVALID;
+    /* Una generación reservada (UINT32_MAX) haría desbordar el contador a 0 y
+     * dejaría una ronda sin poder despertar a nadie. */
+    if (min_gen == UINT32_MAX) return DSM_ERR_INVALID;
 
     uint32_t release[MAX_NODES];
     uint32_t nrelease = 0;

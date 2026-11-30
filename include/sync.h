@@ -9,7 +9,10 @@
 #include "wire.h"
 
 #define DSM_LOCK_SLOTS 256
-#define DSM_BARRIER_SLOTS 64
+/* La tabla de barreras nunca libera una entrada por identificador: al llenarse
+ * se recicla una ronda ya completada. 256 cubre con holgura los usos de una
+ * aplicación sin reservar memoria desproporcionada. */
+#define DSM_BARRIER_SLOTS 256
 
 /* Capacidad de la cola de espera de cada cerrojo en el custodio */
 #define DSM_LOCK_QUEUE 64

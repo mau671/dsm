@@ -231,9 +231,21 @@ uint32_t dsm_mem_frame_alloc(dsm_mem_t *m)
 
 void dsm_mem_frame_free(dsm_mem_t *m, uint32_t frame)
 {
-    if (!m->frame_used || frame >= m->backing_pages) return;
+    if (!m->frame_used || !m->frames || !m->backing_state ||
+        frame >= m->backing_pages) {
+        return;
+    }
 
     pthread_mutex_lock(&m->frames_mu);
+    /* El marco puede seguir asociado a una página: liberar el índice sin
+     * romper esa referencia dejaría a backing_load sirviendo el contenido de
+     * la siguiente página que reutilice el marco. */
+    for (uint32_t page = 0; page < m->npages; page++) {
+        if (m->frames[page] == frame) {
+            m->frames[page] = DSM_PAGE_ID_NONE;
+            m->backing_state[page] = DSM_BACKING_NONE;
+        }
+    }
     m->frame_used[frame] = 0;
     pthread_mutex_unlock(&m->frames_mu);
 }

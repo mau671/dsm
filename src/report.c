@@ -618,10 +618,10 @@ static int report_ensure_dir(const char *path)
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/') continue;
         *p = '\0';
-        if (mkdir(tmp, 0777) != 0 && errno != EEXIST) return DSM_ERR_NO_SPACE;
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return DSM_ERR_NO_SPACE;
         *p = '/';
     }
-    if (mkdir(tmp, 0777) != 0 && errno != EEXIST) return DSM_ERR_NO_SPACE;
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return DSM_ERR_NO_SPACE;
     return DSM_OK;
 }
 

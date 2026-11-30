@@ -244,7 +244,7 @@ static int raid_check_page(const uint8_t *page, uint32_t index)
 static int parse_count(const char *text, uint32_t *out)
 {
     char *end = NULL;
-    unsigned long v = strtoul(text, &end, 0);
+    unsigned long v = strtoul(text, &end, 10);
     if (!text || end == text || *end != '\0' || v == 0 || v > 4096) {
         return 0;
     }
@@ -532,6 +532,11 @@ int main(int argc, char **argv)
             if (!parse_count(argv[4], &pages) ||
                 !parse_count(argv[5], &members)) {
                 usage(argv[0]);
+                return 2;
+            }
+            if (members > MAX_NODES) {
+                fprintf(stderr, "demo: el número de nodos no puede superar %u\n",
+                        (unsigned)MAX_NODES);
                 return 2;
             }
             char tag[64];

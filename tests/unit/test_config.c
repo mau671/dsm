@@ -260,6 +260,19 @@ static int test_malformed_edge_inputs(void)
     int rc = config_load(&cfg, p);
     CHECK(rc == DSM_ERR_CONFIG);
 
+    /* Un '#' dentro de un valor (una ruta) no abre comentario. */
+    p = write_fixture("hash_value.conf", "OUTPUT_DIR = /tmp/a#b\n", path);
+    REQUIRE(p != NULL);
+    CHECK(config_load(&cfg, p) == DSM_OK);
+    CHECK(strcmp(cfg.output_dir, "/tmp/a#b") == 0);
+
+    /* Un nivel de registro desconocido se rechaza; uno válido se conserva. */
+    CHECK(load_fixture("log_bad.conf", "DSM_LOG_LEVEL = VERBOSE\n", &cfg)
+          == DSM_ERR_CONFIG);
+    CHECK(load_fixture("log_trace.conf", "DSM_LOG_LEVEL = TRACE\n", &cfg)
+          == DSM_OK);
+    CHECK(strcmp(cfg.log_level, "TRACE") == 0);
+
     return 0;
 }
 
