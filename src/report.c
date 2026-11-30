@@ -159,10 +159,12 @@ static void report_count_roles(dsm_ctx_t *ctx, uint32_t *nodes,
 
 /* Abre la conexion efimera, envia QUERY_REQ y lee la QUERY_RESP completa. El
  * listener del nodo atiende una sola trama por conexion y la cierra. */
-static int report_query_remote(dsm_ctx_t *ctx, const report_node_t *n,
-                               uint32_t first, uint32_t max,
-                               page_rec_t *out, uint32_t *out_count,
-                               uint8_t *out_more)
+static int report_query_rpc(dsm_ctx_t *ctx, const report_node_t *n,
+                            uint8_t kind, uint8_t scope, uint16_t reserved,
+                            uint32_t first, uint32_t max,
+                            query_resp_t *out_resp,
+                            uint8_t *payload, size_t payload_cap,
+                            uint32_t *out_plen)
 {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -182,10 +184,11 @@ static int report_query_remote(dsm_ctx_t *ctx, const report_node_t *n,
 
     query_req_t q;
     memset(&q, 0, sizeof(q));
-    q.kind  = DSM_QUERY_PAGES;
-    q.scope = DSM_QUERY_LOCAL;
-    q.first = first;
-    q.max   = max;
+    q.kind     = kind;
+    q.scope    = scope;
+    q.reserved = reserved;
+    q.first    = first;
+    q.max      = max;
 
     uint8_t req[DSM_QUERY_REQ_LEN];
     dsm_pack_query_req(&q, req);
@@ -228,14 +231,11 @@ static int report_query_remote(dsm_ctx_t *ctx, const report_node_t *n,
     }
     if (rx_hdr.status != DSM_ST_OK ||
         rx_hdr.payload_len < DSM_QUERY_RESP_HDR_LEN ||
-        rx_hdr.payload_len > DSM_QUERY_RESP_HDR_LEN +
-                             REPORT_QUERY_RECS * DSM_PAGE_REC_LEN) {
+        rx_hdr.payload_len > payload_cap) {
         rc = DSM_ERR_PROTO;
         goto out;
     }
 
-    uint8_t payload[DSM_QUERY_RESP_HDR_LEN +
-                    REPORT_QUERY_RECS * DSM_PAGE_REC_LEN];
     if (dsm_read_full_deadline(fd, payload, rx_hdr.payload_len, recv_ms) != DSM_OK) {
         rc = DSM_ERR_NET;
         goto out;
@@ -246,13 +246,36 @@ static int report_query_remote(dsm_ctx_t *ctx, const report_node_t *n,
         goto out;
     }
 
-    query_resp_t resp;
-    dsm_unpack_query_resp(payload, &resp);
-    if (resp.kind != DSM_QUERY_PAGES || resp.count > max ||
-        rx_hdr.payload_len != DSM_QUERY_RESP_HDR_LEN +
-                              resp.count * DSM_PAGE_REC_LEN) {
+    dsm_unpack_query_resp(payload, out_resp);
+    if (out_resp->kind != kind) {
         rc = DSM_ERR_PROTO;
         goto out;
+    }
+    *out_plen = rx_hdr.payload_len;
+
+out:
+    close(fd);
+    return rc;
+}
+
+static int report_query_remote_ex(dsm_ctx_t *ctx, const report_node_t *n,
+                                  uint16_t reserved, uint32_t first,
+                                  uint32_t max, page_rec_t *out,
+                                  uint32_t *out_count, uint8_t *out_more)
+{
+    uint8_t payload[DSM_QUERY_RESP_HDR_LEN +
+                    REPORT_QUERY_RECS * DSM_PAGE_REC_LEN];
+    query_resp_t resp;
+    uint32_t plen = 0;
+
+    int rc = report_query_rpc(ctx, n, DSM_QUERY_PAGES, DSM_QUERY_LOCAL,
+                              reserved, first, max, &resp,
+                              payload, sizeof(payload), &plen);
+    if (rc != DSM_OK) return rc;
+
+    if (resp.count > max ||
+        plen != DSM_QUERY_RESP_HDR_LEN + resp.count * DSM_PAGE_REC_LEN) {
+        return DSM_ERR_PROTO;
     }
 
     for (uint32_t i = 0; i < resp.count; i++) {
@@ -261,10 +284,51 @@ static int report_query_remote(dsm_ctx_t *ctx, const report_node_t *n,
     }
     *out_count = resp.count;
     *out_more  = resp.more;
+    return DSM_OK;
+}
 
-out:
-    close(fd);
-    return rc;
+static int report_query_remote(dsm_ctx_t *ctx, const report_node_t *n,
+                               uint32_t first, uint32_t max,
+                               page_rec_t *out, uint32_t *out_count,
+                               uint8_t *out_more)
+{
+    return report_query_remote_ex(ctx, n, 0, first, max, out,
+                                  out_count, out_more);
+}
+
+static int report_query_node_stats(dsm_ctx_t *ctx, const report_node_t *n,
+                                   dsm_stats_t *out_st)
+{
+    uint8_t payload[DSM_QUERY_RESP_HDR_LEN + DSM_STATS_WIRE_LEN];
+    query_resp_t resp;
+    uint32_t plen = 0;
+
+    int rc = report_query_rpc(ctx, n, DSM_QUERY_STATS, DSM_QUERY_GLOBAL,
+                              0, 0, 1, &resp,
+                              payload, sizeof(payload), &plen);
+    if (rc != DSM_OK) return rc;
+
+    if (resp.count != 1u ||
+        plen != DSM_QUERY_RESP_HDR_LEN + DSM_STATS_WIRE_LEN) {
+        return DSM_ERR_PROTO;
+    }
+
+    stats_wire_t sw;
+    dsm_unpack_stats(payload + DSM_QUERY_RESP_HDR_LEN, &sw);
+    memset(out_st, 0, sizeof(*out_st));
+    out_st->read_faults       = sw.read_faults;
+    out_st->write_faults      = sw.write_faults;
+    out_st->msgs_sent         = sw.msgs_sent;
+    out_st->msgs_recv         = sw.msgs_recv;
+    out_st->bytes_sent        = sw.bytes_sent;
+    out_st->bytes_recv        = sw.bytes_recv;
+    out_st->dist_tasks_run    = sw.dist_tasks_run;
+    out_st->dist_tasks_failed = sw.dist_tasks_failed;
+    out_st->parity_deltas     = sw.parity_deltas;
+    out_st->stripe_rebuilds   = sw.stripe_rebuilds;
+    out_st->tseq_discarded    = sw.tseq_discarded;
+    out_st->hb_missed         = sw.hb_missed;
+    return DSM_OK;
 }
 
 static uint32_t report_fetch_local(dsm_ctx_t *ctx, uint32_t first,
@@ -281,15 +345,20 @@ static uint32_t report_fetch_local(dsm_ctx_t *ctx, uint32_t first,
         page_local_t *loc = dsm_mem_local(&ctx->mem, p);
         if (!loc) break;
 
+        page_local_t snap;
+        dsm_mem_stripe_lock(&ctx->mem, p);
+        snap = *loc;
+        dsm_mem_stripe_unlock(&ctx->mem, p);
+
         memset(&out[got], 0, sizeof(out[got]));
         out[got].page_id    = p;
         out[got].home       = DSM_SLOT_NONE;
-        out[got].version    = loc->version;
-        out[got].state      = loc->state;
-        out[got].pend_inval = loc->pend_inval;
-        out[got].pend_down  = loc->pend_down;
-        out[got].pid        = loc->pid;
-        out[got].order      = loc->order;
+        out[got].version    = snap.version;
+        out[got].state      = snap.state;
+        out[got].pend_inval = snap.pend_inval;
+        out[got].pend_down  = snap.pend_down;
+        out[got].pid        = snap.pid;
+        out[got].order      = snap.order;
         got++;
     }
     return got;
@@ -305,6 +374,10 @@ static int report_fetch_node(dsm_ctx_t *ctx, const report_node_t *n,
 
     if (n->slot == ctx->memb.self_slot) {
         *out_got = report_fetch_local(ctx, first, count, out);
+        return DSM_OK;
+    }
+    if (n->ip == 0 || n->port == 0) {
+        *out_got = 0;
         return DSM_OK;
     }
 
@@ -472,6 +545,9 @@ dsm_status_t dsm_pages_global(uint32_t first, uint32_t max, char *out,
                     }
                 }
             }
+            if (pid == 0) {
+                (void)dsm_alloc_page_owner(ctx, page, NULL, &pid, &order);
+            }
 
             char cps[8 * MAX_NODES + 4];
             char pidbuf[16];
@@ -577,42 +653,111 @@ static int report_ensure_dir(const char *path)
     return DSM_OK;
 }
 
-/* Reúne los rangos contiguos de páginas materializadas en la vista local. El
- * informe consulta solo esos rangos: recorrer la vista completa con una
- * consulta remota por bloque no terminaría en un tiempo razonable cuando la
- * configuración por defecto mapea un millón de páginas y solo unas pocas
- * tienen datos. */
-static uint32_t report_collect_runs(dsm_ctx_t *ctx, report_run_t *out,
-                                    uint32_t cap, uint32_t max_rows)
+static int report_cmp_u32(const void *a, const void *b)
 {
-    uint32_t runs = 0;
-    uint32_t rows = 0;
-    uint32_t p = 0;
+    uint32_t ua = *(const uint32_t *)a;
+    uint32_t ub = *(const uint32_t *)b;
+    if (ua < ub) return -1;
+    if (ua > ub) return 1;
+    return 0;
+}
 
-    while (p < ctx->mem.npages && rows < max_rows) {
+static size_t report_compact_pages(uint32_t *pages, size_t n)
+{
+    if (n <= 1) return n;
+    qsort(pages, n, sizeof(uint32_t), report_cmp_u32);
+    size_t w = 1;
+    for (size_t i = 1; i < n; i++) {
+        if (pages[i] != pages[w - 1]) {
+            pages[w++] = pages[i];
+        }
+    }
+    return w;
+}
+
+/* Reúne los rangos contiguos de páginas materializadas en cualquier miembro
+ * vivo del clúster. Cada nodo se consulta por su conjunto escaso de páginas
+ * no inválidas, evitando recorrer un millón de páginas vacías por red. */
+static uint32_t report_collect_runs(dsm_ctx_t *ctx,
+                                    const report_node_t *sources,
+                                    uint32_t nsources,
+                                    report_run_t *out, uint32_t cap,
+                                    uint32_t max_rows, int *out_rc)
+{
+    *out_rc = DSM_OK;
+    if (cap == 0 || max_rows == 0) return 0;
+
+    size_t page_cap = (size_t)max_rows * 4u;
+    uint32_t *pages = malloc(page_cap * sizeof(uint32_t));
+    if (!pages) {
+        *out_rc = DSM_ERR_NO_SPACE;
+        return 0;
+    }
+    size_t npages = 0;
+
+    /* Primero se recolectan las páginas materializadas locales. */
+    for (uint32_t p = 0; p < ctx->mem.npages && npages < max_rows; p++) {
         dsm_mem_stripe_lock(&ctx->mem, p);
         uint8_t state = ctx->mem.local[p].state;
         dsm_mem_stripe_unlock(&ctx->mem, p);
-        if (state == DSM_PAGE_I) {
-            p++;
-            continue;
+        if (state != DSM_PAGE_I) {
+            pages[npages++] = p;
         }
+    }
 
-        uint32_t first = p;
-        while (p < ctx->mem.npages && rows < max_rows) {
-            dsm_mem_stripe_lock(&ctx->mem, p);
-            state = ctx->mem.local[p].state;
-            dsm_mem_stripe_unlock(&ctx->mem, p);
-            if (state == DSM_PAGE_I) break;
-            p++;
-            rows++;
+    page_rec_t recs[REPORT_QUERY_RECS];
+    for (uint32_t k = 0; k < nsources; k++) {
+        if (sources[k].slot == ctx->memb.self_slot) continue;
+        if (sources[k].ip == 0 || sources[k].port == 0) continue;
+
+        uint32_t first = 0;
+        uint32_t seen_remote = 0;
+        while (seen_remote < max_rows) {
+            uint32_t got = 0;
+            uint8_t more = 0;
+            uint32_t want = max_rows - seen_remote;
+            if (want > REPORT_QUERY_RECS) want = REPORT_QUERY_RECS;
+
+            int frc = report_query_remote_ex(ctx, &sources[k], 2u, first, want,
+                                             recs, &got, &more);
+            if (frc != DSM_OK) {
+                *out_rc = frc;
+                free(pages);
+                return 0;
+            }
+            for (uint32_t i = 0; i < got; i++) {
+                if (npages == page_cap) {
+                    npages = report_compact_pages(pages, npages);
+                    if (npages == page_cap) break;
+                }
+                pages[npages++] = recs[i].page_id;
+            }
+            seen_remote += got;
+            if (!more || got == 0) break;
+            first = recs[got - 1].page_id + 1u;
+            if (first == 0) break;
         }
+    }
 
-        if (runs >= cap) break;
+    npages = report_compact_pages(pages, npages);
+    if (npages > max_rows) npages = max_rows;
+
+    uint32_t runs = 0;
+    size_t idx = 0;
+    while (idx < npages && runs < cap) {
+        uint32_t first = pages[idx];
+        uint32_t prev = first;
+        idx++;
+        while (idx < npages && pages[idx] == prev + 1u) {
+            prev = pages[idx];
+            idx++;
+        }
         out[runs].first_page = first;
-        out[runs].npages     = p - first;
+        out[runs].npages     = (prev - first) + 1u;
         runs++;
     }
+
+    free(pages);
     return runs;
 }
 
@@ -712,7 +857,7 @@ dsm_status_t dsm_html_report(const char *out_dir)
     fprintf(global, "</table>\n");
 
     fprintf(global,
-            "<h2>Tabla global de páginas</h2>\n"
+            "<h2>Tabla global de paginas</h2>\n"
             "<table>\n<tr><th>Página</th><th>Propietario</th>"
             "<th>Proceso</th><th>Orden</th>"
             "<th>Copyset</th><th>Franja</th></tr>\n");
@@ -750,9 +895,23 @@ dsm_status_t dsm_html_report(const char *out_dir)
                 nodes[k].slot, report_node_state_name(nodes[k].state),
                 nodes[k].mem_pages, ip, (unsigned)nodes[k].port);
 
+        dsm_stats_t node_st;
+        bool have_st = false;
         if (nodes[k].slot == ctx->memb.self_slot) {
+            node_st = st;
+            have_st = true;
+        } else if (nodes[k].ip != 0 && nodes[k].port != 0) {
+            int src = report_query_node_stats(ctx, &nodes[k], &node_st);
+            if (src != DSM_OK) {
+                result = (dsm_status_t)src;
+                goto cleanup;
+            }
+            have_st = true;
+        }
+
+        if (have_st) {
             fprintf(fp,
-                    "<h2>Estadísticas del nodo local</h2>\n"
+                    "<h2>Estadísticas del nodo</h2>\n"
                     "<table>\n"
                     "<tr><th>Métrica</th><th>Valor</th></tr>\n"
                     "<tr><td>Fallos de lectura</td><td>%llu</td></tr>\n"
@@ -764,18 +923,18 @@ dsm_status_t dsm_html_report(const char *out_dir)
                     "<tr><td>Particiones ejecutadas</td><td>%llu</td></tr>\n"
                     "<tr><td>Particiones fallidas</td><td>%llu</td></tr>\n"
                     "</table>\n",
-                    (unsigned long long)st.read_faults,
-                    (unsigned long long)st.write_faults,
-                    (unsigned long long)st.msgs_sent,
-                    (unsigned long long)st.msgs_recv,
-                    (unsigned long long)st.bytes_sent,
-                    (unsigned long long)st.bytes_recv,
-                    (unsigned long long)st.dist_tasks_run,
-                    (unsigned long long)st.dist_tasks_failed);
+                    (unsigned long long)node_st.read_faults,
+                    (unsigned long long)node_st.write_faults,
+                    (unsigned long long)node_st.msgs_sent,
+                    (unsigned long long)node_st.msgs_recv,
+                    (unsigned long long)node_st.bytes_sent,
+                    (unsigned long long)node_st.bytes_recv,
+                    (unsigned long long)node_st.dist_tasks_run,
+                    (unsigned long long)node_st.dist_tasks_failed);
         }
 
         fprintf(fp,
-                "<h2>Tabla de páginas</h2>\n"
+                "<h2>Tabla de paginas</h2>\n"
                 "<table>\n<tr><th>Página</th><th>Estado</th>"
                 "<th>Propietario</th><th>Proceso</th><th>Orden</th>"
                 "<th>Copyset</th><th>Franja</th></tr>\n");
@@ -786,8 +945,15 @@ dsm_status_t dsm_html_report(const char *out_dir)
         result = DSM_ERR_NO_SPACE;
         goto cleanup;
     }
-    uint32_t nruns = report_collect_runs(ctx, runs, REPORT_MAX_RUNS,
-                                         REPORT_MAX_ROWS);
+    int runs_rc = DSM_OK;
+    uint32_t nruns = report_collect_runs(ctx, sources, nsources,
+                                         runs, REPORT_MAX_RUNS,
+                                         REPORT_MAX_ROWS, &runs_rc);
+    if (runs_rc != DSM_OK) {
+        free(runs);
+        result = (dsm_status_t)runs_rc;
+        goto cleanup;
+    }
 
     uint32_t chunk = REPORT_CHUNK_PAGES;
     size_t entries = (size_t)chunk * (nsources ? nsources : 1u);
@@ -861,6 +1027,10 @@ dsm_status_t dsm_html_report(const char *out_dir)
                     }
                 }
 
+                if (pid == 0) {
+                    (void)dsm_alloc_page_owner(ctx, page, NULL, &pid, &order);
+                }
+
                 char cps[8 * MAX_NODES + 4];
                 char pidbuf[16];
                 report_format_copyset(copyset, cps, sizeof(cps));
@@ -879,13 +1049,15 @@ dsm_status_t dsm_html_report(const char *out_dir)
                     size_t idx = (size_t)k * n + i;
                     uint8_t s = states[idx];
                     if (s == DSM_PAGE_I) continue;
+                    uint32_t row_pid   = pids[idx] ? pids[idx] : pid;
+                    uint32_t row_order = pids[idx] ? orders[idx] : order;
                     fprintf(files[k].fp,
                             "<tr><td>%u</td><td>%s</td><td>%u</td>"
                             "<td>%s</td><td>%u</td><td>%s</td><td>%u</td></tr>\n",
                             page, report_state_name(s),
                             ring_home_of(ctx, page),
-                            report_pid_text(pids[idx], pidbuf, sizeof(pidbuf)),
-                            orders[idx], cps, report_stripe(ctx, page));
+                            report_pid_text(row_pid, pidbuf, sizeof(pidbuf)),
+                            row_order, cps, report_stripe(ctx, page));
                 }
             }
 

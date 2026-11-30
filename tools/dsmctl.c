@@ -132,11 +132,11 @@ static int query_connect(const query_conn_t *c)
 /* Envía una QUERY_REQ y recibe la QUERY_RESP completa en rx. El bloque
  * 'extra' se añade después de los 12 bytes de la petición; solo la usa
  * DSM_QUERY_HTML para transportar la ruta de salida. */
-static int query_exchange_full(query_conn_t *c, uint8_t kind, uint8_t scope,
-                               uint32_t first, uint32_t max,
-                               const void *extra, uint32_t extra_len,
-                               query_resp_t *resp, uint8_t *rx,
-                               uint32_t *rx_len)
+static int query_exchange_req(query_conn_t *c, uint8_t kind, uint8_t scope,
+                              uint16_t reserved, uint32_t first, uint32_t max,
+                              const void *extra, uint32_t extra_len,
+                              query_resp_t *resp, uint8_t *rx,
+                              uint32_t *rx_len)
 {
     int fd = query_connect(c);
     if (fd < 0) return DSM_ERR_NET;
@@ -148,10 +148,11 @@ static int query_exchange_full(query_conn_t *c, uint8_t kind, uint8_t scope,
 
     query_req_t q;
     memset(&q, 0, sizeof(q));
-    q.kind  = kind;
-    q.scope = scope;
-    q.first = first;
-    q.max   = max;
+    q.kind     = kind;
+    q.scope    = scope;
+    q.reserved = reserved;
+    q.first    = first;
+    q.max      = max;
 
     uint8_t req_payload[DSM_QUERY_REQ_LEN + DSM_QUERY_HTML_PATH_MAX];
     dsm_pack_query_req(&q, req_payload);
@@ -237,6 +238,16 @@ static int query_exchange_full(query_conn_t *c, uint8_t kind, uint8_t scope,
 out:
     close(fd);
     return rc;
+}
+
+static int query_exchange_full(query_conn_t *c, uint8_t kind, uint8_t scope,
+                               uint32_t first, uint32_t max,
+                               const void *extra, uint32_t extra_len,
+                               query_resp_t *resp, uint8_t *rx,
+                               uint32_t *rx_len)
+{
+    return query_exchange_req(c, kind, scope, 0, first, max, extra, extra_len,
+                              resp, rx, rx_len);
 }
 
 static int query_exchange(query_conn_t *c, uint8_t kind, uint8_t scope,
@@ -542,37 +553,57 @@ static int cmd_pages(query_conn_t *c, const cli_opts_t *opts)
     uint32_t counts[6] = { 0 };
     int rc = DSM_OK;
 
-    /* Recorrido completo: el resumen cuenta todas las páginas, no solo el
-     * rango que se imprime. */
-    for (;;) {
-        uint32_t rx_len = sizeof(rx) - 1u;
-        query_resp_t resp;
-        rc = query_exchange(c, DSM_QUERY_PAGES, DSM_QUERY_LOCAL, total,
-                            MAX_RECORDS, &resp, rx, &rx_len);
-        if (rc != DSM_OK) return rc;
-        if (resp.kind != DSM_QUERY_PAGES) {
-            fprintf(stderr, "dsmctl: tipo de respuesta inesperado\n");
-            return DSM_ERR_PROTO;
-        }
+    uint32_t rx_len = sizeof(rx) - 1u;
+    query_resp_t resp;
+    rc = query_exchange_req(c, DSM_QUERY_PAGES, DSM_QUERY_LOCAL, 1u, 0, 0,
+                            NULL, 0, &resp, rx, &rx_len);
+    if (rc != DSM_OK) return rc;
+    if (resp.kind != DSM_QUERY_PAGES) {
+        fprintf(stderr, "dsmctl: tipo de respuesta inesperado\n");
+        return DSM_ERR_PROTO;
+    }
 
-        uint32_t count = resp.count;
-        if (count > MAX_RECORDS ||
-            rx_len != DSM_QUERY_RESP_HDR_LEN + count * DSM_PAGE_REC_LEN) {
-            fprintf(stderr, "dsmctl: número de registros inconsistente\n");
-            return DSM_ERR_PROTO;
+    if (resp.count == 7u &&
+        rx_len == DSM_QUERY_RESP_HDR_LEN + 7u * DSM_WIRE_WORD_LEN) {
+        wire_word_t w;
+        dsm_unpack_word(rx + DSM_QUERY_RESP_HDR_LEN, &w);
+        total = w.value;
+        for (uint32_t i = 0; i < 6u; i++) {
+            dsm_unpack_word(rx + DSM_QUERY_RESP_HDR_LEN +
+                                (1u + i) * DSM_WIRE_WORD_LEN, &w);
+            counts[i] = w.value;
         }
-        if (count == 0) break;
+    } else {
+        /* Respaldo para nodos que respondan con registros por página. */
+        for (;;) {
+            uint32_t count = resp.count;
+            if (count > MAX_RECORDS ||
+                rx_len != DSM_QUERY_RESP_HDR_LEN + count * DSM_PAGE_REC_LEN) {
+                fprintf(stderr, "dsmctl: número de registros inconsistente\n");
+                return DSM_ERR_PROTO;
+            }
+            if (count == 0) break;
 
-        for (uint32_t i = 0; i < count; i++) {
-            page_rec_t rec;
-            dsm_unpack_page_rec(rx + DSM_QUERY_RESP_HDR_LEN + i * DSM_PAGE_REC_LEN,
-                                &rec);
-            if (rec.state < sizeof(counts) / sizeof(counts[0])) {
-                counts[rec.state]++;
+            for (uint32_t i = 0; i < count; i++) {
+                page_rec_t rec;
+                dsm_unpack_page_rec(rx + DSM_QUERY_RESP_HDR_LEN +
+                                        i * DSM_PAGE_REC_LEN, &rec);
+                if (rec.state < sizeof(counts) / sizeof(counts[0])) {
+                    counts[rec.state]++;
+                }
+            }
+            total += count;
+            if (!resp.more) break;
+
+            rx_len = sizeof(rx) - 1u;
+            rc = query_exchange(c, DSM_QUERY_PAGES, DSM_QUERY_LOCAL, total,
+                                MAX_RECORDS, &resp, rx, &rx_len);
+            if (rc != DSM_OK) return rc;
+            if (resp.kind != DSM_QUERY_PAGES) {
+                fprintf(stderr, "dsmctl: tipo de respuesta inesperado\n");
+                return DSM_ERR_PROTO;
             }
         }
-        total += count;
-        if (!resp.more) break;
     }
 
     printf("Tabla de páginas local\n");

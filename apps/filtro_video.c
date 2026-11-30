@@ -8,7 +8,7 @@
  * puede procesar cualquier rango de cuadros.
  *
  * Uso:
- *   filtro_video <config> <entrada> <salida> [hilos]
+ *   filtro_video [--conf <archivo>] <entrada> <salida> [hilos]
  *   filtro_video --generar <archivo> <ancho> <alto> <cuadros>
  *
  * Formato del archivo: cabecera de tres enteros de 32 bits (ancho, alto,

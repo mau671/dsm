@@ -456,7 +456,6 @@ static int msi_run_a(const char *conf_path)
 
 static int msi_run_b(const char *conf_path, const char *va_text)
 {
-    void *own = NULL;
     int ok = 1;
 
     char *end = NULL;
@@ -470,9 +469,8 @@ static int msi_run_b(const char *conf_path, const char *va_text)
     void *base = (void *)(uintptr_t)raw;
 
     if (dsm_init(conf_path, 0) != DSM_OK ||
-        dsm_thread_attach() != DSM_OK ||
-        dsm_alloc(PAGE_BYTES, &own) != DSM_OK) {
-        printf("B INIT/ALLOC FAIL\n");
+        dsm_thread_attach() != DSM_OK) {
+        printf("B INIT FAIL\n");
         return 1;
     }
 
