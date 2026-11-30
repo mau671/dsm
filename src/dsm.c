@@ -325,14 +325,15 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
     }
     rc = dispatcher_start(ctx);
     if (rc != DSM_OK) {
-        /* Como en dsm_finalize: la reconstrucción pendiente se une primero,
-         * con workers y listener aún vivos, y la red se corta antes de
-         * liberar las estructuras que sus hilos aún usan. */
-        raid_shutdown(ctx);
+        /* La red y el listener siguen vivos hasta unir la reconstrucción;
+         * despachadores y workers se detienen antes de liberar RAID para que
+         * ningún fallo nuevo entre a las franjas. */
         atomic_store(&ctx->running, false);
         msi_abort_waits(ctx);
+        raid_abort_waits(ctx);
         worker_stop(ctx);
         dist_destroy(ctx);
+        raid_shutdown(ctx);
         net_stop_listener(ctx);
         net_destroy(ctx);
         dsm_sig_restore();
@@ -353,17 +354,17 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
     if (rc != DSM_OK) {
         DSM_LOG_ERR("Fallo durante el proceso de descubrimiento y unión al clúster: %s", dsm_strerror(rc));
         /* discovery_join ya creo el hilo listener, que itera mientras
-         * ctx->running sea true. El apagado sigue el orden de dsm_finalize:
-         * primero se une la reconstrucción pendiente —necesita workers y
-         * listener vivos—, luego se detienen despachadores y workers, y la
-         * red se corta antes de destruir memoria, directorio y distribuidor,
-         * cuyos semáforos siguen en uso hasta ese punto. */
-        raid_shutdown(ctx);
+         * ctx->running sea true. Primero se detienen despachadores y workers,
+         * después se une la reconstrucción con el listener todavía vivo y solo
+         * entonces se corta la red antes de destruir memoria, directorio y
+         * distribuidor, cuyos semáforos siguen en uso hasta ese punto. */
         atomic_store(&ctx->running, false);
         msi_abort_waits(ctx);
+        raid_abort_waits(ctx);
         dispatcher_stop(ctx);
         worker_stop(ctx);
         dist_destroy(ctx);
+        raid_shutdown(ctx);
         net_stop_listener(ctx);
         net_destroy(ctx);
         dsm_sig_restore();
@@ -438,21 +439,25 @@ dsm_status_t dsm_finalize(void)
     /* 0. Persistir páginas modificadas en los custodios vivos antes de salir. */
     dsm_flush_modified_before_leave(ctx);
 
-    /* 1. Unir el hilo de reconstruccion antes de cortar la red: puede estar
-     * esperando STRIPE_DATA y necesita workers y listener todavia vivos. */
-    raid_shutdown(ctx);
-
-    /* 2. Detener ciclo de ejecucion primero para que hb_thread pare */
+    /* 1. Cortar el ciclo y despertar a quien espera una transición de página
+     * o una franja para que ningún despachador quede dentro de RAID durante
+     * su destrucción. */
     atomic_store(&ctx->running, false);
     msi_abort_waits(ctx);
+    raid_abort_waits(ctx);
 
-    /* 3. Anunciar salida al cluster y detener hilo de heartbeat */
-    discovery_leave(ctx);
-
-    /* 4. Detener despachadores y workers */
+    /* 2. Detener despachadores y workers antes de liberar RAID: ya no hay
+     * fallos nuevos que puedan entrar a las franjas. */
     dispatcher_stop(ctx);
     worker_stop(ctx);
     dist_destroy(ctx);
+
+    /* 3. Anunciar salida con la red todavía viva. */
+    discovery_leave(ctx);
+
+    /* 4. Unir el hilo de reconstruccion antes de cortar la red: puede estar
+     * esperando STRIPE_DATA y necesita el listener todavia vivo. */
+    raid_shutdown(ctx);
 
     /* 5. Detener red */
     net_stop_listener(ctx);

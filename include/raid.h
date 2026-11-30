@@ -96,6 +96,9 @@ typedef struct dsm_ctx dsm_ctx_t;
 
 int  raid_init(dsm_ctx_t *ctx);
 void raid_shutdown(dsm_ctx_t *ctx);
+/* Despierta a los hilos que esperan una franja para que revisen ctx->running
+ * durante el apagado, antes de destruir el mutex y la condición de RAID. */
+void raid_abort_waits(dsm_ctx_t *ctx);
 
 /* K de datos por franja para un cluster de 'nodes' miembros vivos que aportan
  * memoria: nodes - 1, acotado a [2, DSM_RAID_MAX_K]. */

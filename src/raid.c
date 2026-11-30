@@ -664,6 +664,14 @@ int raid_adopt_k(dsm_ctx_t *ctx, uint32_t k)
     return raid_apply_k(ctx, k, true);
 }
 
+void raid_abort_waits(dsm_ctx_t *ctx)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->raid.mu);
+    pthread_cond_broadcast(&ctx->raid.cond);
+    pthread_mutex_unlock(&ctx->raid.mu);
+}
+
 void raid_shutdown(dsm_ctx_t *ctx)
 {
     if (!ctx) return;
