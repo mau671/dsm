@@ -237,7 +237,7 @@ data/        video y fotografía reales para las aplicaciones de prueba
 - [API pública](docs/API.md) — firmas, parámetros, errores, estado y protocolo de red.
 - [Aplicaciones de prueba](docs/Aplicaciones_de_prueba.md) — diseño, dimensionamiento de memoria y ejecución multinodo.
 - [Informe técnico final](docs/EntregaFinal/SO-P1-EntregaFinal-MauricioGonzalezPrendas-SamuelDuranMaroto.pdf) — arquitectura, protocolo, coherencia MSI, paridad RAID y validación.
-- [Manual de usuario](docs/EntregaFinal/ManualDeUsuario.pdf) — instalación, configuración, operación y diagnóstico con `dsmctl`.
+- [Manual de usuario](docs/EntregaFinal/SO-P1-ManualDeUsuario-MauricioGonzalezPrendas-SamuelDuranMaroto.pdf) — instalación, configuración, operación y diagnóstico con `dsmctl`.
 
 ## Requisitos
 
