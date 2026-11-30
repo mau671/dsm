@@ -2102,6 +2102,7 @@ uint32_t membership_alive_count(dsm_ctx_t *ctx)
 void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
 {
     uint64_t now = mono_ms();
+    bool stale_view = (w->epoch < atomic_load(&m->epoch));
     pthread_rwlock_wrlock(&m->rw);
 
     for (uint32_t i = 0; i < w->count; i++) {
@@ -2110,6 +2111,12 @@ void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
         if (s >= MAX_NODES) continue;
         if (wire->state == DSM_NODE_DEAD) continue;
         if (memcmp(wire->uuid, m->self_uuid, 16) == 0) continue;
+
+        bool present = (m->present[s / 8] & (1u << (s % 8))) != 0;
+        /* De una vista con época anterior se aprenden ranuras ausentes, pero
+         * no se sobrescriben filas vivas: esa vista pudo observar antes del
+         * último cambio de estado o de dirección. */
+        if (stale_view && present) continue;
         if (s == m->self_slot) {
             /* Una ranura propia provisional puede estar ocupada de hecho por
              * un nodo que ya la reclamó. Si su UUID es menor, la vista del par
@@ -2122,7 +2129,6 @@ void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
             }
         }
 
-        bool present = (m->present[s / 8] & (1u << (s % 8))) != 0;
         if (present && memcmp(m->nodes[s].uuid, wire->uuid, 16) != 0) {
             if (memcmp(m->nodes[s].uuid, wire->uuid, 16) < 0) {
                 continue; /* la ranura pertenece al nodo de UUID menor */
@@ -2130,7 +2136,8 @@ void membership_merge_wire(dsm_membership_t *m, const welcome_t *w)
         }
         if (!present) {
             /* Una ranura en cuarentena tras su baja o ya dictaminada DEAD para
-             * la misma identidad no se reincorpora desde un WELCOME atrasado. */
+             * la misma identidad no se reincorpora desde un WELCOME atrasado;
+             * el camino de un reingreso real es el latido. */
             if (m->reusable_after_ms[s] > now) {
                 continue;
             }
@@ -2271,10 +2278,9 @@ void membership_on_welcome(dsm_ctx_t *ctx, const dsm_msg_t *m)
     }
 
     uint64_t epoch = atomic_load(&ctx->memb.epoch);
-    if (w.epoch < epoch) {
-        return;
-    }
-
+    /* Una vista con época menor puede seguir aportando filas de nodos que este
+     * nodo no conoce; descartarla entera rompía la convergencia del merge. La
+     * fusión protege las filas presentes de las vistas atrasadas. */
     membership_merge_wire(&ctx->memb, &w);
     epoch = atomic_load(&ctx->memb.epoch);
     if (w.epoch > epoch) {
