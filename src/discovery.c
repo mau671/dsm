@@ -734,6 +734,11 @@ static int probe_peer(dsm_ctx_t *ctx, const struct sockaddr_in *addr, welcome_t 
     free(rx_payload);
     close(fd);
 
+    if (unpack_rc == DSM_OK && ctx->cfg.redundancy &&
+        rx_hdr.data_version >= 2u && rx_hdr.data_version <= DSM_RAID_MAX_K) {
+        (void)raid_adopt_k(ctx, rx_hdr.data_version);
+    }
+
     return (unpack_rc == DSM_OK) ? DSM_OK : DSM_ERR_PROTO;
 }
 
@@ -2216,6 +2221,7 @@ static void membership_replicate(dsm_ctx_t *ctx)
         hdr.src_slot      = m->self_slot;
         hdr.dst_slot      = s;
         hdr.epoch         = w.epoch;
+        hdr.data_version  = ctx->cfg.redundancy ? raid_locked_k(ctx) : 0u;
         hdr.payload_len   = (uint32_t)len;
         (void)dsm_net_send(ctx, s, &hdr, payload);
     }
@@ -2250,7 +2256,13 @@ void membership_on_welcome(dsm_ctx_t *ctx, const dsm_msg_t *m)
      * redundancia activa, el K derivado de la membresía cambia y todas las
      * vistas deben ajustarlo, no solo la que atendió el JOIN. */
     if (ctx->cfg.redundancy && ctx->raid.stripes) {
-        int rrc = raid_reconfigure(ctx);
+        int rrc;
+        if (m->hdr.data_version >= 2u &&
+            m->hdr.data_version <= DSM_RAID_MAX_K) {
+            rrc = raid_adopt_k(ctx, m->hdr.data_version);
+        } else {
+            rrc = raid_reconfigure(ctx);
+        }
         if (rrc != DSM_OK) {
             DSM_LOG_WARN("No se pudo ajustar K tras fusionar la membresía: %s",
                          dsm_strerror((dsm_status_t)rrc));

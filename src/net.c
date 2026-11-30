@@ -304,6 +304,7 @@ static void *listener_thread_main(void *arg)
                 resp_hdr.cluster_id    = ctx->cfg.cluster_id;
                 resp_hdr.proto_version = DSM_PROTO_VERSION;
                 resp_hdr.type          = MSG_WELCOME;
+                resp_hdr.data_version  = ctx->cfg.redundancy ? raid_locked_k(ctx) : 0u;
                 resp_hdr.status        = (peer_hash == ctx->cfg.shared_hash) ? DSM_ST_OK
                                                                           : DSM_ST_CONFIG_MISMATCH;
                 if (wlen == 0) {

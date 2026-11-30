@@ -744,7 +744,11 @@ void dsm_alloc_import(dsm_ctx_t *ctx, const alloc_rec_t *recs, uint32_t count)
             }
         }
     }
+    bool has_alloc = (ctx->alloc.next_page > 0);
     pthread_mutex_unlock(&ctx->alloc.mu);
+    if (has_alloc) {
+        raid_lock_k(ctx);
+    }
 }
 
 /* Difunde la instantánea del mapa a los pares vivos. El coordinador la envía
@@ -785,6 +789,7 @@ static void alloc_broadcast_map(dsm_ctx_t *ctx)
         hdr.src_slot      = ctx->memb.self_slot;
         hdr.dst_slot      = s;
         hdr.epoch         = atomic_load(&ctx->memb.epoch);
+        hdr.data_version  = ctx->cfg.redundancy ? raid_locked_k(ctx) : 0u;
         hdr.payload_len   = (uint32_t)len;
         (void)dsm_net_send(ctx, s, &hdr, payload);
     }
@@ -954,7 +959,11 @@ void dsm_alloc_on_sync_state(dsm_ctx_t *ctx, const dsm_msg_t *m)
             pthread_cond_broadcast(&ctx->alloc.sync_cv);
         }
     }
+    bool has_alloc = (ctx->alloc.next_page > 0);
     pthread_mutex_unlock(&ctx->alloc.mu);
+    if (has_alloc) {
+        raid_lock_k(ctx);
+    }
 }
 
 /* Ranura propia. Un contexto de prueba aislado debe fijarla antes de usar el
@@ -1154,6 +1163,7 @@ dsm_status_t dsm_alloc(uint64_t size, void **out)
                              true);
         ctx->alloc.map_seq++;
         pthread_mutex_unlock(&ctx->alloc.mu);
+        raid_lock_k(ctx);
         alloc_broadcast_map(ctx);
     } else {
         alloc_msg_t req;
@@ -1229,6 +1239,7 @@ dsm_status_t dsm_alloc(uint64_t size, void **out)
         alloc_note_reserved(ctx, first, npages);
     }
 
+    raid_lock_k(ctx);
     alloc_tag_pages(ctx, first, npages);
 
     *out = ctx->mem.view + ((uint64_t)first * ctx->cfg.page_size);

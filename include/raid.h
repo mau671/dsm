@@ -70,6 +70,7 @@ typedef struct {
     uint32_t          nstripes;
     uint32_t          page_size;
     _Atomic uint32_t  k;
+    bool              k_locked;
     uint32_t          next_pending;
     pthread_mutex_t   rebuild_mu;
     pthread_cond_t    rebuild_cv;
@@ -94,6 +95,12 @@ uint32_t raid_k_for_nodes(uint32_t nodes);
 uint32_t raid_k_effective(dsm_ctx_t *ctx);
 /* Recalcula K y las estructuras de franja al terminar la unión al cluster. */
 int  raid_reconfigure(dsm_ctx_t *ctx);
+/* Fija el K vigente una vez que existen reservas o escrituras en el clúster. */
+void raid_lock_k(dsm_ctx_t *ctx);
+/* Devuelve K si ya quedó fijado por reservas o franjas usadas; 0 si sigue abierto. */
+uint32_t raid_locked_k(dsm_ctx_t *ctx);
+/* Adopta el K fijado por el clúster recibido en WELCOME y lo bloquea localmente. */
+int  raid_adopt_k(dsm_ctx_t *ctx, uint32_t k);
 
 int  raid_on_write(dsm_ctx_t *ctx, uint32_t page,
                    const uint8_t *old_data, const uint8_t *new_data);

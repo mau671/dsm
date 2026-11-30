@@ -464,34 +464,44 @@ int raid_init(dsm_ctx_t *ctx)
     return DSM_OK;
 }
 
-int raid_reconfigure(dsm_ctx_t *ctx)
+static bool raid_stripes_touched_locked(const dsm_raid_t *r)
+{
+    if (r->k_locked) return true;
+    for (uint32_t sid = 0; sid < r->nstripes; sid++) {
+        if (r->stripes[sid].version != 0u || r->parity[sid] != NULL ||
+            r->stripes[sid].state != DSM_STRIPE_ACTIVE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int raid_apply_k(dsm_ctx_t *ctx, uint32_t k, bool force_lock)
 {
     if (!ctx) return DSM_ERR_INVALID;
     dsm_raid_t *r = &ctx->raid;
     if (!ctx->cfg.redundancy) return DSM_OK;
     if (!r->stripes || !r->parity) return DSM_OK;
+    if (k < 2u || k > DSM_RAID_MAX_K) return DSM_ERR_INVALID;
 
     uint32_t ps = (uint32_t)ctx->mem.page_size;
     uint32_t npages = ctx->mem.npages;
-    uint32_t k = raid_k_for_nodes(membership_alive_count(ctx));
-    if (k == atomic_load_explicit(&r->k, memory_order_acquire) ||
-        ps == 0 || npages == 0) {
-        return DSM_OK;
-    }
+    if (ps == 0 || npages == 0) return DSM_OK;
 
     /* Cambiar K reasigna páginas a franjas. Solo es seguro antes de que la
-     * paridad tenga contenido: una vez escrito, la franja conserva su K. */
+     * paridad o el mapa global tengan contenido: una vez fijado, se conserva. */
     pthread_mutex_lock(&r->mu);
-    bool touched = false;
-    for (uint32_t sid = 0; sid < r->nstripes; sid++) {
-        if (r->stripes[sid].version != 0u || r->parity[sid] != NULL ||
-            r->stripes[sid].state != DSM_STRIPE_ACTIVE) {
-            touched = true;
-            break;
-        }
+    if (raid_stripes_touched_locked(r)) {
+        r->k_locked = true;
+        pthread_mutex_unlock(&r->mu);
+        return DSM_OK;
+    }
+    if (k == atomic_load_explicit(&r->k, memory_order_acquire)) {
+        if (force_lock) r->k_locked = true;
+        pthread_mutex_unlock(&r->mu);
+        return DSM_OK;
     }
     pthread_mutex_unlock(&r->mu);
-    if (touched) return DSM_OK;
 
     uint32_t nstripes = npages / k + ((npages % k) != 0 ? 1u : 0u);
     stripe_rt_t *stripes = calloc(nstripes, sizeof(*stripes));
@@ -517,14 +527,8 @@ int raid_reconfigure(dsm_ctx_t *ctx)
     }
 
     pthread_mutex_lock(&r->mu);
-    for (uint32_t sid = 0; sid < r->nstripes; sid++) {
-        if (r->stripes[sid].version != 0u || r->parity[sid] != NULL ||
-            r->stripes[sid].state != DSM_STRIPE_ACTIVE) {
-            touched = true;
-            break;
-        }
-    }
-    if (touched) {
+    if (raid_stripes_touched_locked(r)) {
+        r->k_locked = true;
         pthread_mutex_unlock(&r->mu);
         free(parity);
         free(stripes);
@@ -538,6 +542,9 @@ int raid_reconfigure(dsm_ctx_t *ctx)
     r->parity = parity;
     r->nstripes = nstripes;
     atomic_store_explicit(&r->k, k, memory_order_release);
+    if (force_lock) {
+        r->k_locked = true;
+    }
     pthread_mutex_unlock(&r->mu);
 
     for (uint32_t sid = 0; sid < old_nstripes; sid++) {
@@ -549,6 +556,48 @@ int raid_reconfigure(dsm_ctx_t *ctx)
     DSM_LOG_INFO("Paridad: K=%u para %u nodos vivos", k,
                  membership_alive_count(ctx));
     return DSM_OK;
+}
+
+int raid_reconfigure(dsm_ctx_t *ctx)
+{
+    if (!ctx) return DSM_ERR_INVALID;
+    if (!ctx->cfg.redundancy) return DSM_OK;
+    uint32_t k = raid_k_for_nodes(membership_alive_count(ctx));
+    return raid_apply_k(ctx, k, false);
+}
+
+void raid_lock_k(dsm_ctx_t *ctx)
+{
+    if (!ctx || !ctx->cfg.redundancy) return;
+    dsm_raid_t *r = &ctx->raid;
+    if (!r->stripes) return;
+    pthread_mutex_lock(&r->mu);
+    r->k_locked = true;
+    pthread_mutex_unlock(&r->mu);
+}
+
+uint32_t raid_locked_k(dsm_ctx_t *ctx)
+{
+    if (!ctx || !ctx->cfg.redundancy) return 0u;
+    dsm_raid_t *r = &ctx->raid;
+    if (!r->stripes || !r->parity) return 0u;
+
+    uint32_t locked = 0u;
+    pthread_mutex_lock(&r->mu);
+    if (raid_stripes_touched_locked(r)) {
+        r->k_locked = true;
+        locked = atomic_load_explicit(&r->k, memory_order_acquire);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return locked;
+}
+
+int raid_adopt_k(dsm_ctx_t *ctx, uint32_t k)
+{
+    if (!ctx) return DSM_ERR_INVALID;
+    if (!ctx->cfg.redundancy || k == 0u) return DSM_OK;
+    if (k < 2u || k > DSM_RAID_MAX_K) return DSM_ERR_INVALID;
+    return raid_apply_k(ctx, k, true);
 }
 
 void raid_shutdown(dsm_ctx_t *ctx)
@@ -645,6 +694,7 @@ int raid_on_write(dsm_ctx_t *ctx, uint32_t page,
         uint32_t version;
         uint32_t prev;
         pthread_mutex_lock(&ctx->raid.mu);
+        ctx->raid.k_locked = true;
         prev = ctx->raid.stripes[sid].version;
         version = prev + 1u;
         ctx->raid.stripes[sid].version = version;
@@ -763,6 +813,7 @@ void raid_on_parity_delta(dsm_ctx_t *ctx, const dsm_msg_t *m)
             status = DSM_ST_NOT_HOME;
         } else {
             pthread_mutex_lock(&ctx->raid.mu);
+            ctx->raid.k_locked = true;
             stripe_rt_t *live = &ctx->raid.stripes[sid];
             uint32_t expected = live->version + 1u;
             version = live->version;

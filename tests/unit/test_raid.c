@@ -8,6 +8,8 @@
 
 #include "test.h"
 #include "raid.h"
+#include "dsm_internal.h"
+#include <string.h>
 
 static int test_rebuild_dato_con_paridad(void)
 {
@@ -73,6 +75,57 @@ static int test_rebuild_pagina_multibyte(void)
     return 0;
 }
 
+static void raid_test_setup_ctx(dsm_ctx_t *ctx, uint32_t alive_nodes)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->cfg.page_size = 4096u;
+    ctx->cfg.view_size = 4096u * 64u;
+    ctx->cfg.redundancy = true;
+    ctx->mem.page_size = ctx->cfg.page_size;
+    ctx->mem.view_size = ctx->cfg.view_size;
+    ctx->mem.npages = 64u;
+    pthread_rwlock_init(&ctx->memb.rw, NULL);
+    for (uint32_t s = 0; s < alive_nodes; s++) {
+        ctx->memb.present[s / 8u] |= (uint8_t)(1u << (s % 8u));
+        ctx->memb.nodes[s].slot = s;
+        ctx->memb.nodes[s].state = DSM_NODE_ALIVE;
+        ctx->memb.nodes[s].mem_pages = 1024u;
+        ctx->memb.nodes[s].is_client = 0u;
+    }
+}
+
+static int test_adopt_locked_k(void)
+{
+    dsm_ctx_t node_ctx;
+    raid_test_setup_ctx(&node_ctx, 4u);
+    REQUIRE(raid_init(&node_ctx) == DSM_OK);
+    CHECK(raid_locked_k(&node_ctx) == 0u);
+    CHECK(raid_k_effective(&node_ctx) == 3u);
+
+    /* Tras reservar o escribir, K queda fijado en 3 aunque baje a 3 nodos. */
+    raid_lock_k(&node_ctx);
+    CHECK(raid_locked_k(&node_ctx) == 3u);
+    node_ctx.memb.nodes[3].state = DSM_NODE_DEAD;
+    CHECK(raid_reconfigure(&node_ctx) == DSM_OK);
+    CHECK(raid_k_effective(&node_ctx) == 3u);
+
+    /* Un cliente/nodo nuevo que ve solo 3 nodos adopta K=3 del WELCOME. */
+    dsm_ctx_t joiner_ctx;
+    raid_test_setup_ctx(&joiner_ctx, 3u);
+    REQUIRE(raid_init(&joiner_ctx) == DSM_OK);
+    CHECK(raid_k_effective(&joiner_ctx) == 2u);
+    CHECK(raid_adopt_k(&joiner_ctx, raid_locked_k(&node_ctx)) == DSM_OK);
+    CHECK(raid_k_effective(&joiner_ctx) == 3u);
+    CHECK(raid_reconfigure(&joiner_ctx) == DSM_OK);
+    CHECK(raid_k_effective(&joiner_ctx) == 3u);
+
+    raid_shutdown(&joiner_ctx);
+    pthread_rwlock_destroy(&joiner_ctx.memb.rw);
+    raid_shutdown(&node_ctx);
+    pthread_rwlock_destroy(&node_ctx.memb.rw);
+    return 0;
+}
+
 int main(void)
 {
     printf("=== Test Suite: RAID rebuild ===\n");
@@ -81,6 +134,7 @@ int main(void)
     RUN_TEST(test_rebuild_solo_dato_superviviente);
     RUN_TEST(test_rebuild_paridad_con_datos);
     RUN_TEST(test_rebuild_pagina_multibyte);
+    RUN_TEST(test_adopt_locked_k);
 
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;
