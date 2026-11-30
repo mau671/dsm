@@ -504,21 +504,24 @@ static int test_shared_hash_ignores_local(void)
         "VIEW_SIZE = 4294967296\n"
         "PORT_MIN = 27600\n"
         "PORT_MAX = 27699\n"
-        "DISCOVERY_GROUP = 239.255.42.1\n"
         "REDUNDANCY = false\n"
         "NODE_MEM = 1073741824\n"
         "BASE_ADDR_TSAN = 0x4000000000\n"
         "OUTPUT_DIR = /tmp/otro\n"
         "DSM_LOG_LEVEL = ERROR\n"
         "WORKER_THREADS = 1\n"
+        "DISPATCHER_THREADS = 1\n"
         "HB_INTERVAL_MS = 900\n"
-        "REQUEST_TIMEOUT_MS = 8000\n", path);
+        "REQUEST_TIMEOUT_MS = 8000\n"
+        "CHUNK_PAGES = 2\n"
+        "DIST_TIMEOUT_MS = 8000\n", path);
     REQUIRE(pb != NULL);
     REQUIRE(config_load(&b, pb) == DSM_OK);
 
     CHECK(a.node_mem != b.node_mem);
     CHECK(strcmp(a.output_dir, b.output_dir) != 0);
     CHECK(a.worker_threads != b.worker_threads);
+    CHECK(a.hb_interval_ms != b.hb_interval_ms);
     CHECK(a.shared_hash == b.shared_hash);
 
     return 0;

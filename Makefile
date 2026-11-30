@@ -137,7 +137,7 @@ test-e2e: debug $(E2E_BINS)
 	@set -e; for t in $(E2E_BINS); do echo ">> Ejecutando $$t"; ./$$t; echo ""; done
 	@echo "Todas las pruebas de extremo a extremo pasaron exitosamente."
 
-test: test-unit
+test: test-unit test-e2e
 
 clean:
 	rm -rf $(BUILD)

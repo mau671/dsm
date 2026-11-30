@@ -11,8 +11,10 @@ static int g_fails = 0;
 #define RUN_TEST(fn) do {                                   \
     g_tests++;                                              \
     printf("-- %s\n", #fn);                                 \
+    int fails_before_ = g_fails;                            \
     int r_ = fn();                                          \
     if (r_ != 0) { g_fails++; printf("   FALLO\n"); }       \
+    else if (g_fails != fails_before_) { printf("   FALLO\n"); } \
     else { printf("   OK\n"); }                             \
 } while (0)
 

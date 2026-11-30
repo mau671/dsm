@@ -1064,14 +1064,6 @@ static int test_two_threads_contend(void)
     CHECK(dsm_lock(lock_id) == DSM_ERR_BUSY);
     CHECK(dsm_unlock(lock_id) == DSM_OK);
 
-    /* (e) Un hilo distinto del propietario tampoco puede liberarlo. */
-    {
-        pthread_t other = pthread_self();
-        (void)other;
-        CHECK(dsm_lock(lock_id) == DSM_OK);
-        CHECK(dsm_unlock(lock_id) == DSM_OK);
-    }
-
     dsm_thread_detach();
     CHECK(dsm_finalize() == DSM_OK);
     unlink(conf);
@@ -1080,20 +1072,44 @@ static int test_two_threads_contend(void)
 
 /* --- Prueba (e): liberacion desde un hilo que no es el propietario --- */
 
-static uint32_t g_cross_lock;
+typedef struct {
+    uint32_t        lock_id;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            locked;
+    bool            release_now;
+    int             rc;
+} cross_owner_t;
 
 static void *cross_owner_main(void *arg)
 {
-    int *out = (int *)arg;
+    cross_owner_t *co = (cross_owner_t *)arg;
+    int rc = DSM_OK;
+
     if (dsm_thread_attach() != DSM_OK) {
-        *out = DSM_ERR_MEM;
-        return NULL;
+        rc = DSM_ERR_MEM;
+    } else {
+        rc = (int)dsm_lock(co->lock_id);
     }
-    *out = (int)dsm_lock(g_cross_lock);
-    /* El hilo dueno duerme hasta que el principal intenta liberar. */
-    usleep(300000);
-    int rel = (int)dsm_unlock(g_cross_lock);
-    if (rel != DSM_OK && *out == DSM_OK) *out = rel;
+
+    pthread_mutex_lock(&co->mu);
+    co->rc = rc;
+    co->locked = true;
+    pthread_cond_signal(&co->cv);
+    while (!co->release_now) {
+        pthread_cond_wait(&co->cv, &co->mu);
+    }
+    pthread_mutex_unlock(&co->mu);
+
+    if (rc == DSM_OK) {
+        int rel = (int)dsm_unlock(co->lock_id);
+        if (rel != DSM_OK) {
+            pthread_mutex_lock(&co->mu);
+            co->rc = rel;
+            pthread_mutex_unlock(&co->mu);
+        }
+    }
+
     dsm_thread_detach();
     return NULL;
 }
@@ -1109,18 +1125,37 @@ static int test_unlock_requires_owner(void)
         return -1;
     }
 
-    g_cross_lock = 777u;
-    int rc = DSM_OK;
+    cross_owner_t co = {
+        .lock_id     = 777u,
+        .mu          = PTHREAD_MUTEX_INITIALIZER,
+        .cv          = PTHREAD_COND_INITIALIZER,
+        .locked      = false,
+        .release_now = false,
+        .rc          = DSM_OK
+    };
     pthread_t t;
-    REQUIRE(pthread_create(&t, NULL, cross_owner_main, &rc) == 0);
-    usleep(120000);
+    REQUIRE(pthread_create(&t, NULL, cross_owner_main, &co) == 0);
 
-    CHECK(rc == DSM_OK);
+    pthread_mutex_lock(&co.mu);
+    while (!co.locked) {
+        pthread_cond_wait(&co.cv, &co.mu);
+    }
+    int lock_rc = co.rc;
+    pthread_mutex_unlock(&co.mu);
+
+    CHECK(lock_rc == DSM_OK);
     /* El hilo principal no es el propietario: la liberacion debe fallar. */
-    CHECK(dsm_unlock(g_cross_lock) == DSM_ERR_INVALID);
+    CHECK(dsm_unlock(co.lock_id) == DSM_ERR_INVALID);
+
+    pthread_mutex_lock(&co.mu);
+    co.release_now = true;
+    pthread_cond_signal(&co.cv);
+    pthread_mutex_unlock(&co.mu);
 
     pthread_join(t, NULL);
-    CHECK(rc == DSM_OK);
+    CHECK(co.rc == DSM_OK);
+    pthread_cond_destroy(&co.cv);
+    pthread_mutex_destroy(&co.mu);
 
     dsm_thread_detach();
     CHECK(dsm_finalize() == DSM_OK);

@@ -50,6 +50,24 @@ static void kernel_fill(void *arg, const dsm_dist_part_t *part,
     out->items = part->nbytes;
 }
 
+/* Kernel que falla en la partición 1 para probar el rechazo de dsm_dist_verify. */
+static void kernel_partial_fail(void *arg, const dsm_dist_part_t *part,
+                                dsm_dist_result_t *out)
+{
+    (void)arg;
+    uint8_t *dst = (uint8_t *)(uintptr_t)part->dst_va;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)part->src_va;
+
+    if (part->id == 1u) {
+        out->status = 1u;
+        out->items  = 0;
+        return;
+    }
+
+    memcpy(dst, src, (size_t)part->nbytes);
+    out->items = part->nbytes;
+}
+
 static dsm_ctx_t *ctx_create(void)
 {
     dsm_ctx_t *ctx = dsm_ctx_create_test();
@@ -445,6 +463,55 @@ static int test_html_report(void)
     return 0;
 }
 
+static int test_dist_verify_rejects_nonzero_status(void)
+{
+    dsm_ctx_t *ctx = ctx_create();
+    REQUIRE(ctx != NULL);
+
+    REQUIRE(dsm_dist_register(KERNEL_XOR + 1u, kernel_partial_fail, NULL) == DSM_OK);
+
+    dsm_dist_part_t parts[2];
+    parts_init(parts, 2, 64);
+
+    uint32_t workers[1] = { 0 };
+    REQUIRE(dsm_dist_launch(300, KERNEL_XOR + 1u, parts, 2, workers, 1, 1000) == DSM_OK);
+
+    dsm_dist_result_t results[2];
+    uint32_t got = 0;
+    while (got < 2) {
+        uint32_t n = 2 - got;
+        REQUIRE(dsm_dist_collect(300, results + got, &n, 1000) == DSM_OK);
+        if (n == 0) break;
+        got += n;
+    }
+    REQUIRE(got == 2);
+
+    uint64_t expected_crc = 0;
+    bool saw_ok = false;
+    bool saw_fail = false;
+    for (uint32_t i = 0; i < got; i++) {
+        if (results[i].status == 0) {
+            saw_ok = true;
+            CHECK(results[i].crc32 != 0);
+        } else {
+            saw_fail = true;
+            CHECK(results[i].crc32 == 0);
+        }
+        expected_crc ^= results[i].crc32;
+    }
+    CHECK(saw_ok);
+    CHECK(saw_fail);
+
+    /* Aunque expected_crc coincida con el XOR agregado de los resultados,
+     * dsm_dist_verify debe devolver ok=false porque una partición falló. */
+    bool ok = true;
+    CHECK(dsm_dist_verify(300, expected_crc, &ok) == DSM_OK);
+    CHECK(ok == false);
+
+    ctx_destroy(ctx);
+    return 0;
+}
+
 static int test_api_requires_init(void)
 {
     dsm_dist_result_t out;
@@ -467,6 +534,7 @@ int main(void)
     RUN_TEST(test_dist_register_replace_and_full);
     RUN_TEST(test_dist_launch_rejects_invalid);
     RUN_TEST(test_dist_unknown_kernel_fails);
+    RUN_TEST(test_dist_verify_rejects_nonzero_status);
     RUN_TEST(test_pages_global_text);
     RUN_TEST(test_html_report);
     RUN_TEST(test_api_requires_init);

@@ -9,7 +9,7 @@
 #define PORT_NEED   8u
 
 #define NODE_COUNT  3u
-#define TEST_PAGES  24u
+#define TEST_PAGES  64u
 #define STRIPE_K    2u
 
 #define START_TIMEOUT_MS   90000u
@@ -220,6 +220,7 @@ static bool choose_victim(uint16_t port, uint32_t pages,
         uint32_t slot = slots[idx];
         uint32_t candidates[4096];
         uint32_t ncand = 0;
+        uint32_t unrecoverable = 0;
 
         for (uint32_t p = 0; p < pages; p++) {
             if (home_of_page[p] != slot) continue;
@@ -231,9 +232,18 @@ static bool choose_victim(uint16_t port, uint32_t pages,
             for (uint32_t q = first_page; q < last_page; q++) {
                 if (home_of_page[q] == slot) count++;
             }
-            if (count == 1) candidates[ncand++] = p;
+            if (count == 1) {
+                candidates[ncand++] = p;
+            } else if (count > 1) {
+                unrecoverable++;
+            }
         }
 
+        if (unrecoverable > 0) {
+            printf("FAIL: el nodo %u tiene %u página(s) en franjas irrecuperables\n",
+                   slot, unrecoverable);
+            return false;
+        }
         if (ncand > plan->npages) {
             plan->victim = slot;
             plan->npages = ncand < 4096u ? ncand : 4096u;
@@ -242,6 +252,92 @@ static bool choose_victim(uint16_t port, uint32_t pages,
     }
 
     return plan->npages > 0;
+}
+
+static bool read_file_text(const char *path, char *out, size_t capacity)
+{
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    size_t got = fread(out, 1, capacity - 1u, fp);
+    out[got] = '\0';
+    fclose(fp);
+    return got > 0;
+}
+
+static bool verify_html_reports(uint16_t port, uint32_t reader_slot,
+                                uint32_t other_slot, uint32_t pages)
+{
+    char *args[] = { "html", e2e_state.report_dir, NULL };
+    char out[4096];
+    if (!run_ctl(port, args, out, sizeof(out))) {
+        printf("FAIL: dsmctl html falló en el puerto %u: %s\n", port, out);
+        return false;
+    }
+
+    size_t cap = 262144u;
+    char *buf = malloc(cap);
+    if (!buf) return false;
+
+    bool ok = true;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/global.html", e2e_state.report_dir);
+    if (!read_file_text(path, buf, cap)) {
+        printf("FAIL: no se pudo leer %s\n", path);
+        ok = false;
+    } else {
+        if (!strstr(buf, "Tabla global de páginas") ||
+            strstr(buf, "No hay páginas materializadas") != NULL) {
+            printf("FAIL: global.html no contiene páginas materializadas\n");
+            ok = false;
+        }
+        char first_row[32], last_row[32];
+        snprintf(first_row, sizeof(first_row), "<tr><td>0</td>");
+        snprintf(last_row, sizeof(last_row), "<tr><td>%u</td>", pages - 1u);
+        if (!strstr(buf, first_row) || !strstr(buf, last_row)) {
+            printf("FAIL: global.html no incluye todo el rango 0..%u\n",
+                   pages - 1u);
+            ok = false;
+        }
+    }
+
+    snprintf(path, sizeof(path), "%s/nodo-%u.html",
+             e2e_state.report_dir, reader_slot);
+    if (!read_file_text(path, buf, cap)) {
+        printf("FAIL: no se pudo leer %s\n", path);
+        ok = false;
+    } else {
+        char first_row[32], last_row[32];
+        snprintf(first_row, sizeof(first_row), "<tr><td>0</td>");
+        snprintf(last_row, sizeof(last_row), "<tr><td>%u</td>", pages - 1u);
+        if (!strstr(buf, first_row) || !strstr(buf, last_row)) {
+            printf("FAIL: nodo-%u.html no incluye páginas remotas 0..%u\n",
+                   reader_slot, pages - 1u);
+            ok = false;
+        }
+    }
+
+    snprintf(path, sizeof(path), "%s/nodo-%u.html",
+             e2e_state.report_dir, other_slot);
+    if (!read_file_text(path, buf, cap)) {
+        printf("FAIL: no se pudo leer %s\n", path);
+        ok = false;
+    }
+
+    free(buf);
+    return ok;
+}
+
+static void cleanup_report_dir(const uint32_t slots[NODE_COUNT])
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/global.html", e2e_state.report_dir);
+    unlink(path);
+    for (uint32_t i = 0; i < NODE_COUNT; i++) {
+        snprintf(path, sizeof(path), "%s/nodo-%u.html",
+                 e2e_state.report_dir, slots[i]);
+        unlink(path);
+    }
+    rmdir(e2e_state.report_dir);
 }
 
 int main(void)
@@ -450,18 +546,29 @@ int main(void)
      * cuenta debe dejar de crecer antes de leer: un fallo de página que llega
      * mientras la franja aún se reconstruye es terminal para el hilo. */
     e2e_child_t *reader_child = NULL;
+    e2e_child_t *other_child = NULL;
     uint16_t reader_port = 0;
+    uint16_t other_port = 0;
+    uint32_t reader_slot = 0;
+    uint32_t other_slot = 0;
     unsigned long long rebuilds = 0;
     if (pass) {
         for (uint32_t i = 0; i < NODE_COUNT; i++) {
             if (slots[i] != plan.victim && nodes[i]->pid > 0) {
-                reader_child = nodes[i];
-                reader_port = ports[slots[i]];
-                break;
+                if (!reader_child) {
+                    reader_child = nodes[i];
+                    reader_port = ports[slots[i]];
+                    reader_slot = slots[i];
+                } else {
+                    other_child = nodes[i];
+                    other_port = ports[slots[i]];
+                    other_slot = slots[i];
+                }
             }
         }
-        if (!reader_child || reader_port == 0) {
-            printf("FAIL: no quedó ningún nodo lector vivo\n");
+        if (!reader_child || reader_port == 0 ||
+            !other_child || other_port == 0) {
+            printf("FAIL: no quedaron dos nodos lectores vivos\n");
             pass = false;
         }
     }
@@ -491,33 +598,52 @@ int main(void)
     }
 
     if (pass) {
-        /* Se leen solo páginas cuyo dato custodiaba la víctima y cuya franja
-         * conserva la compañera y la paridad. La primera lectura de cada
-         * página ejerce la reconstrucción. */
-        uint32_t to_read = plan.npages < 8u ? plan.npages : 8u;
-        uint32_t read_ok = 0;
-        for (uint32_t i = 0; i < to_read && pass; i++) {
-            char command[160];
-            snprintf(command, sizeof(command), "READPAGE 0x%llx %u",
-                     va, plan.pages[i]);
-            e2e_send(reader_child, command);
-            char response[512] = "";
-            if (!e2e_wait_line(reader_child, "READPAGE ", response,
-                               sizeof(response),
-                               e2e_now_ms() + READ_TIMEOUT_MS) ||
-                !strstr(response, "PASS")) {
-                pass = false;
-                break;
-            }
-            read_ok++;
-        }
-        if (pass) {
-            printf("  Páginas reconstruidas y verificadas: %u\n", read_ok);
+        /* El primer superviviente lee las 64 páginas completas, verificando
+         * todas las franjas reconstruidas y las vivas sin DSM_ERR_NODE_DOWN. */
+        char command[160];
+        snprintf(command, sizeof(command), "READ 0x%llx %u", va, pages);
+        e2e_send(reader_child, command);
+        char response[512] = "";
+        if (!e2e_wait_line(reader_child, "READ PASS", response,
+                           sizeof(response),
+                           e2e_now_ms() + READ_TIMEOUT_MS)) {
+            printf("FAIL: la lectura completa en el primer superviviente falló\n");
+            pass = false;
         } else {
-            printf("FAIL: la lectura verificada tras la caída no coincide\n");
+            printf("  Todas las páginas verificadas en nodo %u: %u\n",
+                   reader_slot, pages);
         }
     }
 
+    if (pass) {
+        /* Consulta HTML desde el segundo superviviente antes de que lea el
+         * bloque: debe incluir las páginas materializadas remotamente en el
+         * primer superviviente. */
+        if (!verify_html_reports(other_port, reader_slot, other_slot, pages)) {
+            pass = false;
+        } else {
+            printf("  Informe HTML verificó páginas remotas en nodo %u\n",
+                   reader_slot);
+        }
+    }
+
+    if (pass) {
+        char command[160];
+        snprintf(command, sizeof(command), "READ 0x%llx %u", va, pages);
+        e2e_send(other_child, command);
+        char response[512] = "";
+        if (!e2e_wait_line(other_child, "READ PASS", response,
+                           sizeof(response),
+                           e2e_now_ms() + READ_TIMEOUT_MS)) {
+            printf("FAIL: la lectura completa en el segundo superviviente falló\n");
+            pass = false;
+        } else {
+            printf("  Todas las páginas verificadas en nodo %u: %u\n",
+                   other_slot, pages);
+        }
+    }
+
+    cleanup_report_dir(slots);
     for (uint32_t i = 0; i < NODE_COUNT; i++) {
         e2e_stop_child(nodes[i]);
     }

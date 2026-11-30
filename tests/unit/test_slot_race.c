@@ -110,7 +110,7 @@ static void write_conf(const char *path, uint16_t port_min, uint16_t port_max)
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-            "CLUSTER_ID=0x534F3031\n"
+            "CLUSTER_ID=0x534F%04X\n"
             "PAGE_SIZE=4096\n"
             "BASE_ADDR=0x200000000000\n"
             "VIEW_SIZE=4294967296\n"
@@ -120,8 +120,10 @@ static void write_conf(const char *path, uint16_t port_min, uint16_t port_max)
             "NODE_MEM=67108864\n"
             "PORT_MIN=%u\n"
             "PORT_MAX=%u\n"
-            "CONNECT_TIMEOUT_MS=1000\n"
-            "DISCOVERY_TIMEOUT_MS=1000\n"
+            "DISCOVERY_GROUP=239.255.42.106\n"
+            "DISCOVERY_PORT=27706\n"
+            "CONNECT_TIMEOUT_MS=200\n"
+            "DISCOVERY_TIMEOUT_MS=300\n"
             "SEND_TIMEOUT_MS=4000\n"
             "REQUEST_TIMEOUT_MS=8000\n"
             "REQUEST_RETRIES=3\n"
@@ -137,7 +139,7 @@ static void write_conf(const char *path, uint16_t port_min, uint16_t port_max)
             "LOCK_TIMEOUT_MS=5000\n"
             "WORKER_QUEUE_CAP=1024\n"
             "DSM_LOG_LEVEL=ERROR\n",
-            port_min, port_max);
+            (unsigned)(getpid() & 0xFFFFu), port_min, port_max);
     fclose(f);
 }
 
@@ -451,11 +453,10 @@ static int test_simultaneous_slot_assignment(void)
 
             if (!pick_port_window(&cursor, &port_min, &port_max)) {
                 snprintf(reason, sizeof(reason),
-                         "no queda un tramo libre de %u puertos en el bloque %u-%u; "
-                         "se omiten las corridas restantes",
+                         "no queda un tramo libre de %u puertos en el bloque %u-%u",
                          TEST_PORT_WINDOW, TEST_PORT_BLOCK_MIN, TEST_PORT_BLOCK_MAX);
                 printf("   %s\n", reason);
-                return 0;
+                return -1;
             }
 
             int rc = run_scenario(port_min, port_max);

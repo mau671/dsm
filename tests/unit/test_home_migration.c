@@ -142,7 +142,7 @@ static void write_conf(const char *path, uint16_t port_min, uint16_t port_max)
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
-            "CLUSTER_ID=0x534F3031\n"
+            "CLUSTER_ID=0x534F%04X\n"
             "PAGE_SIZE=4096\n"
             "BASE_ADDR=0x200000000000\n"
             "VIEW_SIZE=4294967296\n"
@@ -152,6 +152,8 @@ static void write_conf(const char *path, uint16_t port_min, uint16_t port_max)
             "NODE_MEM=67108864\n"
             "PORT_MIN=%u\n"
             "PORT_MAX=%u\n"
+            "DISCOVERY_GROUP=239.255.42.104\n"
+            "DISCOVERY_PORT=27704\n"
             "CONNECT_TIMEOUT_MS=1000\n"
             "DISCOVERY_TIMEOUT_MS=1000\n"
             "SEND_TIMEOUT_MS=4000\n"
@@ -169,7 +171,7 @@ static void write_conf(const char *path, uint16_t port_min, uint16_t port_max)
             "LOCK_TIMEOUT_MS=5000\n"
             "WORKER_QUEUE_CAP=1024\n"
             "DSM_LOG_LEVEL=ERROR\n",
-            port_min, port_max);
+            (unsigned)(getpid() & 0xFFFFu), port_min, port_max);
     fclose(f);
 }
 
@@ -216,10 +218,25 @@ static int read_exact(int fd, void *buf, size_t len, int timeout_ms)
     return 1;
 }
 
+static int send_exact(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
 static int send_command(int fd, char command)
 {
-    ssize_t n = write(fd, &command, 1);
-    return n == 1;
+    return send_exact(fd, &command, 1);
 }
 
 static void close_fd(int *fd)
@@ -289,6 +306,18 @@ static int read_status(int status_fd, const char *step, int *out_code,
         }
         return 1;
     }
+}
+
+static int grant_step_va(int cmd_fd, int status_fd, char command, uint64_t va,
+                         const char *step, int *out_code, char *reason,
+                         size_t reason_cap)
+{
+    if (!send_command(cmd_fd, command) ||
+        !send_exact(cmd_fd, &va, sizeof(va))) {
+        snprintf(reason, reason_cap, "no se pudo enviar '%s' al hijo", step);
+        return 0;
+    }
+    return read_status(status_fd, step, out_code, reason, reason_cap);
 }
 
 static int grant_step(int cmd_fd, int status_fd, char command, const char *step,
@@ -397,7 +426,9 @@ static void run_child(const char *conf_b, int status_fd, int cmd_fd)
     signal(SIGPIPE, SIG_IGN);
 
     char command = 0;
-    if (!read_exact(cmd_fd, &command, 1, STEP_TIMEOUT_MS) || command != CMD_START) {
+    uint64_t va = 0;
+    if (!read_exact(cmd_fd, &command, 1, STEP_TIMEOUT_MS) || command != CMD_START ||
+        !read_exact(cmd_fd, &va, sizeof(va), STEP_TIMEOUT_MS) || va == 0) {
         child_report(status_fd, B_COMMAND_FAIL, "sin orden de arranque");
         _exit(B_COMMAND_FAIL);
     }
@@ -412,12 +443,9 @@ static void run_child(const char *conf_b, int status_fd, int cmd_fd)
         _exit(B_ATTACH_FAIL);
     }
 
-    void *base = NULL;
-    if (dsm_alloc((uint64_t)BLOCK_PAGES * PAGE_BYTES, &base) != DSM_OK) {
-        child_report(status_fd, B_ALLOC_FAIL, b_reason(B_ALLOC_FAIL));
-        _exit(B_ALLOC_FAIL);
-    }
-    uint8_t *block = (uint8_t *)base;
+    /* La vista se mapea en BASE_ADDR en ambos nodos: B accede al bloque
+     * reservado por A mediante la dirección virtual recibida del padre. */
+    uint8_t *block = (uint8_t *)(uintptr_t)va;
 
     uint32_t slot = 0;
     uint32_t nodes = 0;
@@ -632,9 +660,10 @@ static int run_scenario(uint16_t port_min, uint16_t port_max)
         goto cleanup;
     }
 
-    /* B se une y confirma su ranura. */
-    if (!grant_step(command[1], status[0], CMD_START, "union de B",
-                    &b_code, reason, sizeof(reason))) {
+    /* B se une y confirma su ranura, recibiendo la dirección del bloque de A. */
+    if (!grant_step_va(command[1], status[0], CMD_START,
+                       (uint64_t)(uintptr_t)base, "union de B",
+                       &b_code, reason, sizeof(reason))) {
         printf("   B no se unio al cluster: %s\n", reason);
         ok = 0;
         if (b_code == B_INIT_FAIL &&

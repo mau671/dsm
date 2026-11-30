@@ -57,10 +57,12 @@ static int test_membership_evaluate_timeouts(void)
     ctx.memb.self_slot = 0;
     membership_add_self(&ctx);
 
-    /* Simular nodo remoto en slot 1 */
+    /* Simular nodo remoto en slot 1 con latidos ya iniciados */
     ctx.memb.nodes[1].slot = 1;
     ctx.memb.nodes[1].state = DSM_NODE_ALIVE;
     ctx.memb.nodes[1].last_hb_ms = 1000;
+    ctx.memb.nodes[1].joined_ms = 1000;
+    ctx.memb.nodes[1].hb_seen = 1;
     ctx.memb.present[0] |= 0x02; /* Bit 1 en present */
 
     /* Evaluación a 1000 + 1000 ms: 2 missed (ALIVE) */
@@ -96,10 +98,12 @@ static int test_membership_reusable_slot_delay(void)
     ctx.memb.self_slot = 0;
     membership_add_self(&ctx);
 
-    /* Añadir nodo 1 */
+    /* Añadir nodo 1 con latidos ya iniciados */
     ctx.memb.nodes[1].slot = 1;
     ctx.memb.nodes[1].state = DSM_NODE_ALIVE;
     ctx.memb.nodes[1].last_hb_ms = 1000;
+    ctx.memb.nodes[1].joined_ms = 1000;
+    ctx.memb.nodes[1].hb_seen = 1;
     ctx.memb.present[0] |= 0x02;
 
     /* Siguiente slot libre con 0 y 1 ocupados debe ser 2 */
@@ -194,10 +198,12 @@ static int test_membership_heartbeat_revival(void)
     ctx.memb.self_slot = 0;
     membership_add_self(&ctx);
 
-    /* Simular nodo 1 */
+    /* Simular nodo 1 con latidos previos */
     ctx.memb.nodes[1].slot = 1;
     ctx.memb.nodes[1].state = DSM_NODE_ALIVE;
     ctx.memb.nodes[1].last_hb_ms = 1000;
+    ctx.memb.nodes[1].joined_ms = 1000;
+    ctx.memb.nodes[1].hb_seen = 1;
     ctx.memb.present[0] |= 0x02;
 
     /* Transición a SUSPECT tras 4 latidos perdidos */
@@ -360,6 +366,80 @@ static int test_membership_concurrent_stress(void)
     return 0;
 }
 
+static int test_membership_join_grace_period(void)
+{
+    dsm_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.cfg.page_size = 4096;
+    ctx.cfg.node_mem = 256ULL << 20;
+    ctx.cfg.max_runtime_nodes = 256;
+    ctx.cfg.hb_interval_ms = 500;
+    ctx.cfg.hb_suspect = 3;
+    ctx.cfg.hb_dead = 6;
+    ctx.cfg.reconnect_max_ms = 2000;
+
+    membership_init(&ctx);
+    ctx.memb.self_slot = 0;
+    membership_add_self(&ctx);
+
+    /* Nodo 1 recién unido: sin latidos aún (hb_seen == 0). */
+    ctx.memb.nodes[1].slot = 1;
+    ctx.memb.nodes[1].state = DSM_NODE_ALIVE;
+    ctx.memb.nodes[1].joined_ms = 1000;
+    ctx.memb.nodes[1].last_hb_ms = 1000;
+    ctx.memb.nodes[1].hb_seen = 0;
+    ctx.memb.present[0] |= 0x02;
+
+    /* Supera hb_dead * hb_interval_ms (3000 ms), pero dentro de 30000 ms sigue ALIVE. */
+    membership_evaluate(&ctx, 5000);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_ALIVE);
+    CHECK(membership_slot_present(&ctx, 1) == true);
+
+    membership_evaluate(&ctx, 30999);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_ALIVE);
+    CHECK(membership_slot_present(&ctx, 1) == true);
+
+    /* Al vencer DISCOVERY_JOIN_GRACE_MS (30000 ms) sin ningún latido, pasa a DEAD. */
+    membership_evaluate(&ctx, 31000);
+    CHECK(ctx.memb.nodes[1].state == DSM_NODE_DEAD);
+    CHECK(membership_slot_present(&ctx, 1) == false);
+    CHECK(ctx.memb.reusable_after_ms[1] == 31000 + 2000);
+
+    /* Nodo 2 sí envía un primer latido durante la gracia: activa hb_seen y
+     * pasa a evaluarse con hb_suspect / hb_dead normales. */
+    ctx.memb.nodes[2].slot = 2;
+    ctx.memb.nodes[2].state = DSM_NODE_ALIVE;
+    ctx.memb.nodes[2].joined_ms = 32000;
+    ctx.memb.nodes[2].last_hb_ms = 32000;
+    ctx.memb.nodes[2].hb_seen = 0;
+    ctx.memb.present[0] |= 0x04;
+
+    dsm_msg_t hb_msg;
+    memset(&hb_msg, 0, sizeof(hb_msg));
+    hb_msg.hdr.type = MSG_HEARTBEAT;
+    hb_msg.hdr.src_slot = 2;
+    hb_msg.hdr.dst_slot = 0;
+    hb_msg.hdr.payload_len = 12;
+    uint8_t payload[12];
+    uint64_t inc_net = dsm_htonll(1);
+    uint32_t free_p = htonl(1024);
+    memcpy(payload, &inc_net, 8);
+    memcpy(payload + 8, &free_p, 4);
+    hb_msg.payload = payload;
+
+    membership_on_heartbeat(&ctx, &hb_msg);
+    CHECK(ctx.memb.nodes[2].hb_seen == 1);
+    uint64_t hb_ts = ctx.memb.nodes[2].last_hb_ms;
+
+    membership_evaluate(&ctx, hb_ts + 2000);
+    CHECK(ctx.memb.nodes[2].state == DSM_NODE_SUSPECT);
+    membership_evaluate(&ctx, hb_ts + 3500);
+    CHECK(ctx.memb.nodes[2].state == DSM_NODE_DEAD);
+
+    membership_destroy(&ctx);
+    return 0;
+}
+
 int main(void)
 {
     printf("=== Test Suite: Membership ===\n");
@@ -369,6 +449,7 @@ int main(void)
     RUN_TEST(test_membership_epoch_and_leave);
     RUN_TEST(test_membership_heartbeat_revival);
     RUN_TEST(test_membership_node_down_handling);
+    RUN_TEST(test_membership_join_grace_period);
     RUN_TEST(test_membership_concurrent_stress);
 
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
