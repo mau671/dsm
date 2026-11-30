@@ -1598,6 +1598,30 @@ static int discovery_join_locked(dsm_ctx_t *ctx)
         }
     }
 
+    /* Varios clientes pueden arrancar a la vez y descubrirse entre ellos antes
+     * de ver un nodo que aporte memoria. Un cliente no debe fallar por esa
+     * vista parcial: reintenta el descubrimiento durante una ventana acotada,
+     * igual que el asentamiento de un nodo. */
+    if (ctx->cfg.client_mode && !membership_has_memory_node(ctx)) {
+        uint64_t wait_ms = (uint64_t)ctx->cfg.discovery_timeout_ms * 8u;
+        if (wait_ms < 5000u) wait_ms = 5000u;
+        if (wait_ms > 15000u) wait_ms = 15000u;
+        uint64_t deadline = mono_ms() + wait_ms;
+
+        while (!membership_has_memory_node(ctx) && mono_ms() < deadline) {
+            discovery_walk_t retry;
+            uint64_t pass_epoch = max_epoch;
+            if (discovery_pass(ctx, &retry, &pass_epoch) == DSM_OK) {
+                if (pass_epoch > max_epoch) max_epoch = pass_epoch;
+                walk = retry;
+            }
+            if (membership_has_memory_node(ctx)) break;
+            uint64_t mark = membership_progress_mark(&ctx->memb);
+            membership_progress_wait(&ctx->memb, mark,
+                                     mono_ms() + DISCOVERY_SETTLE_STEP_MS);
+        }
+    }
+
     if (!membership_has_memory_node(ctx)) {
         if (ctx->cfg.client_mode) {
             DSM_LOG_ERR("Modo cliente: no se encontró ningún nodo con memoria en el clúster");
