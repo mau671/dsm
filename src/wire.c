@@ -871,6 +871,8 @@ const char *dsm_msg_type_name(uint16_t type)
     case MSG_ALLOC_RESP:      return "ALLOC_RESP";
     case MSG_FREE_REQ:        return "FREE_REQ";
     case MSG_FREE_RESP:       return "FREE_RESP";
+    case MSG_ALLOC_SYNC:      return "ALLOC_SYNC";
+    case MSG_ALLOC_STATE:     return "ALLOC_STATE";
     case MSG_NACK:            return "NACK";
     default:                  return "UNKNOWN";
     }

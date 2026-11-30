@@ -105,17 +105,20 @@ int ring_build(dsm_ring_t *r, dsm_membership_t *m)
     if (!r || !m) return DSM_ERR_INVALID;
 
     uint32_t total = 0;
+    uint32_t nslots = 0;
     for (uint32_t s = 0; s < MAX_NODES; s++) {
         if (ring_slot_live(m, s)) {
             total += ring_node_vnodes(m, s);
+            nslots++;
         }
     }
 
     if (total == 0) {
         /* Sin ningun nodo con memoria no hay custodio posible para ninguna
          * página: un cliente solo puede operar contra un cluster con memoria. */
-        r->n     = 0;
-        r->built = false;
+        r->n      = 0;
+        r->nslots = 0;
+        r->built  = false;
         r->epoch = m->epoch;
         r->sig   = ring_membership_sig(m);
         DSM_LOG_ERR("El anillo no tiene ningun nodo con memoria: se necesita "
@@ -161,8 +164,9 @@ int ring_build(dsm_ring_t *r, dsm_membership_t *m)
     }
     free(pairs);
 
-    r->n     = total;
-    r->built = true;
+    r->n      = total;
+    r->nslots = nslots;
+    r->built  = true;
     r->epoch = m->epoch;
     r->sig   = ring_membership_sig(m);
     return DSM_OK;
@@ -176,6 +180,7 @@ void ring_free(dsm_ring_t *r)
     r->vpos  = NULL;
     r->vslot = NULL;
     r->n     = 0;
+    r->nslots = 0;
     r->cap   = 0;
     r->epoch = 0;
     r->sig   = 0;
@@ -195,6 +200,52 @@ static uint32_t ring_lookup(const dsm_ring_t *r, uint64_t pos)
         }
     }
     return (lo == r->n) ? 0 : lo;
+}
+
+/* Selecciona el custodio de page_id. Con redundancia activa aplica antiafinidad
+ * por franja para que las K páginas de datos de una misma franja queden en
+ * ranuras distintas mientras existan suficientes nodos vivos. */
+static uint32_t ring_lookup_home(const dsm_ctx_t *ctx, uint32_t page_id)
+{
+    const dsm_ring_t *r = &ctx->ring;
+    if (!r->built || r->n == 0) {
+        return DSM_SLOT_NONE;
+    }
+    if (!ctx->cfg.redundancy || r->nslots < 2u) {
+        return r->vslot[ring_lookup(r, fmix64(page_id))];
+    }
+
+    uint32_t raid_k = atomic_load_explicit(&ctx->raid.k, memory_order_acquire);
+    uint32_t k = (raid_k >= 2u) ? raid_k : raid_k_for_nodes(r->nslots);
+    if (k < 2u) k = 2u;
+    if (k > DSM_RAID_MAX_K) k = DSM_RAID_MAX_K;
+
+    uint32_t sid = page_id / k;
+    uint32_t pos = page_id % k;
+    uint32_t used[DSM_RAID_MAX_K];
+
+    for (uint32_t j = 0; j <= pos; j++) {
+        uint32_t idx = ring_lookup(r, fmix64((uint64_t)sid * k + j));
+        uint32_t chosen = r->vslot[idx];
+        if (j < r->nslots) {
+            for (uint32_t step = 0; step < r->n; step++) {
+                uint32_t cand = r->vslot[(idx + step) % r->n];
+                bool clash = false;
+                for (uint32_t prev = 0; prev < j; prev++) {
+                    if (used[prev] == cand) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if (!clash) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+        used[j] = chosen;
+    }
+    return used[pos];
 }
 
 /* Ranura de respaldo cuando el anillo no se puede construir. Prefiere la
@@ -233,7 +284,7 @@ uint32_t ring_home_of(dsm_ctx_t *ctx, uint32_t page_id)
     self = m->self_slot;
     uint64_t sig = ring_membership_sig(m);
     if (ctx->ring.built && ctx->ring.sig == sig) {
-        home = ctx->ring.vslot[ring_lookup(&ctx->ring, fmix64(page_id))];
+        home = ring_lookup_home(ctx, page_id);
     }
     pthread_rwlock_unlock(&m->rw);
 
@@ -243,7 +294,7 @@ uint32_t ring_home_of(dsm_ctx_t *ctx, uint32_t page_id)
         pthread_rwlock_wrlock(&m->rw);
         int rc = ring_build(&ctx->ring, m);
         if (rc == DSM_OK && ctx->ring.built) {
-            home = ctx->ring.vslot[ring_lookup(&ctx->ring, fmix64(page_id))];
+            home = ring_lookup_home(ctx, page_id);
         }
         pthread_rwlock_unlock(&m->rw);
     }

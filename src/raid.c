@@ -7,15 +7,18 @@
  */
 #include "raid.h"
 #include "dsm_internal.h"
+#include "msi.h"
 #include "sigsegv.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <sys/mman.h>
 
 #define DSM_RAID_MAX_GATHER   (DSM_RAID_MAX_K + 1u)
-#define DSM_RAID_PARITY_ATTEMPTS 3u
+#define DSM_RAID_PARITY_ATTEMPTS (DSM_RAID_MAX_K + 2u)
+#define DSM_RAID_MOVE_ATTEMPTS 8u
 #define DSM_RAID_REBUILD_QUEUE_CAP MAX_NODES
 
 uint32_t raid_k_for_nodes(uint32_t nodes)
@@ -30,8 +33,9 @@ uint32_t raid_k_for_nodes(uint32_t nodes)
 uint32_t raid_k_effective(dsm_ctx_t *ctx)
 {
     if (!ctx) return 2u;
-    if (ctx->raid.stripes && ctx->raid.k >= 2u) {
-        return ctx->raid.k;
+    uint32_t rk = atomic_load_explicit(&ctx->raid.k, memory_order_acquire);
+    if (ctx->raid.stripes && rk >= 2u) {
+        return rk;
     }
     return raid_k_for_nodes(membership_alive_count(ctx));
 }
@@ -189,6 +193,19 @@ static int raid_pending_wait(dsm_ctx_t *ctx, int idx, uint32_t req,
 
 /* --- Utilidades de franja ------------------------------------------------ */
 
+static bool raid_slot_stores_data(dsm_ctx_t *ctx, uint32_t slot)
+{
+    if (!ctx || slot >= MAX_NODES) return false;
+    dsm_membership_t *m = &ctx->memb;
+    pthread_rwlock_rdlock(&m->rw);
+    bool ok = (membership_slot_present(ctx, slot) &&
+               m->nodes[slot].state == DSM_NODE_ALIVE &&
+               !m->nodes[slot].is_client &&
+               m->nodes[slot].mem_pages > 0);
+    pthread_rwlock_unlock(&m->rw);
+    return ok;
+}
+
 static void raid_stripe_refresh(dsm_ctx_t *ctx, stripe_rt_t *s)
 {
     uint32_t k = raid_k_effective(ctx);
@@ -206,8 +223,9 @@ static void raid_stripe_refresh(dsm_ctx_t *ctx, stripe_rt_t *s)
     uint32_t limit = ctx->cfg.max_runtime_nodes;
     if (limit > MAX_NODES) limit = MAX_NODES;
     uint32_t chosen = DSM_SLOT_NONE;
-    for (uint32_t slot = 0; slot < limit; slot++) {
-        if (!membership_is_alive(ctx, slot)) continue;
+    for (uint32_t off = 0; off < limit; off++) {
+        uint32_t slot = (limit > 0) ? ((s->stripe_id + off) % limit) : off;
+        if (!raid_slot_stores_data(ctx, slot)) continue;
         bool used = false;
         for (uint32_t j = 0; j < k; j++) {
             if (s->data_slot[j] == slot) {
@@ -378,6 +396,12 @@ int raid_init(dsm_ctx_t *ctx)
         pthread_mutex_destroy(&r->mu);
         return DSM_ERR_MEM;
     }
+    if (pthread_cond_init(&r->rebuild_cv, NULL) != 0) {
+        pthread_mutex_destroy(&r->rebuild_mu);
+        pthread_cond_destroy(&r->cond);
+        pthread_mutex_destroy(&r->mu);
+        return DSM_ERR_MEM;
+    }
     rebuild_qhead = 0;
     rebuild_qtail = 0;
     rebuild_qlen = 0;
@@ -413,7 +437,7 @@ int raid_init(dsm_ctx_t *ctx)
 
     r->nstripes = nstripes;
     r->page_size = ps;
-    r->k = k;
+    atomic_store_explicit(&r->k, k, memory_order_release);
     for (uint32_t sid = 0; sid < nstripes; sid++) {
         stripe_rt_t *s = &r->stripes[sid];
         s->stripe_id = sid;
@@ -450,7 +474,10 @@ int raid_reconfigure(dsm_ctx_t *ctx)
     uint32_t ps = (uint32_t)ctx->mem.page_size;
     uint32_t npages = ctx->mem.npages;
     uint32_t k = raid_k_for_nodes(membership_alive_count(ctx));
-    if (k == r->k || ps == 0 || npages == 0) return DSM_OK;
+    if (k == atomic_load_explicit(&r->k, memory_order_acquire) ||
+        ps == 0 || npages == 0) {
+        return DSM_OK;
+    }
 
     /* Cambiar K reasigna páginas a franjas. Solo es seguro antes de que la
      * paridad tenga contenido: una vez escrito, la franja conserva su K. */
@@ -510,7 +537,7 @@ int raid_reconfigure(dsm_ctx_t *ctx)
     r->stripes = stripes;
     r->parity = parity;
     r->nstripes = nstripes;
-    r->k = k;
+    atomic_store_explicit(&r->k, k, memory_order_release);
     pthread_mutex_unlock(&r->mu);
 
     for (uint32_t sid = 0; sid < old_nstripes; sid++) {
@@ -534,19 +561,19 @@ void raid_shutdown(dsm_ctx_t *ctx)
     rebuild_qtail = 0;
     rebuild_qlen = 0;
     r->rebuild_pending = false;
+    pthread_cond_broadcast(&r->rebuild_cv);
     pthread_t th = r->rebuild_thread;
     pthread_mutex_unlock(&r->rebuild_mu);
 
-    /* El hilo de reconstrucción se auto-termina al vaciarse la cola y su
-     * handle quedaba sin unir. Se recoge siempre que exista uno, esté en
-     * ejecución o ya haya declarado su salida, y así ningún hilo joinable
-     * sobrevive al apagado. */
+    /* Recoge el hilo de reconstrucción si sigue activo o pendiente de join
+     * para no dejar ningún hilo joinable tras el apagado. */
     if (th) {
         pthread_join(th, NULL);
         pthread_mutex_lock(&r->rebuild_mu);
         r->rebuild_thread = 0;
         pthread_mutex_unlock(&r->rebuild_mu);
     }
+    pthread_cond_destroy(&r->rebuild_cv);
     pthread_mutex_destroy(&r->rebuild_mu);
 
     if (r->parity) {
@@ -843,12 +870,18 @@ void raid_on_stripe_read(dsm_ctx_t *ctx, const dsm_msg_t *m)
                                                   false);
         if (s->parity_frame_valid && frame) {
             memcpy(buf, frame, ps);
-        } else {
+        } else if (s->version != 0u) {
             status = DSM_ST_NO_SPACE;
         }
         pthread_mutex_unlock(&ctx->raid.mu);
+    } else if (m->hdr.page_id >= ctx->mem.npages) {
+        status = DSM_ST_NOT_HOME;
     } else if (!raid_local_page(ctx, m->hdr.page_id, buf)) {
-        status = DSM_ST_NO_SPACE;
+        if (ring_home_of(ctx, m->hdr.page_id) != ctx->memb.self_slot) {
+            status = DSM_ST_NOT_HOME;
+        }
+        /* Una página superviviente nunca tocada en su home es lógicamente
+         * ceros; buf ya está inicializado a cero. */
     }
 
     (void)dsm_pack_stripe_data(buf, wire, ps);
@@ -951,6 +984,17 @@ void raid_on_state_report(dsm_ctx_t *ctx, const dsm_msg_t *m)
     DSM_LOG_WARN("Paridad: franja %u degradada por caida notificada", w.value);
 }
 
+static void raid_wake_stripe_pages(dsm_ctx_t *ctx, const stripe_rt_t *s, uint32_t k)
+{
+    if (!ctx || !s) return;
+    if (k > DSM_RAID_MAX_K) k = DSM_RAID_MAX_K;
+    for (uint32_t j = 0; j < k; j++) {
+        if (s->data_page[j] != DSM_PAGE_ID_NONE) {
+            msi_page_wake(ctx, s->data_page[j]);
+        }
+    }
+}
+
 void raid_on_dir_done(dsm_ctx_t *ctx, const dsm_msg_t *m)
 {
     if (!ctx || !m || !m->payload ||
@@ -959,9 +1003,18 @@ void raid_on_dir_done(dsm_ctx_t *ctx, const dsm_msg_t *m)
     dsm_unpack_word(m->payload, &w);
     if (w.value >= ctx->raid.nstripes) return;
 
+    stripe_rt_t snap;
     pthread_mutex_lock(&ctx->raid.mu);
     ctx->raid.stripes[w.value].state = DSM_STRIPE_ACTIVE;
+    snap = ctx->raid.stripes[w.value];
+    pthread_cond_broadcast(&ctx->raid.cond);
     pthread_mutex_unlock(&ctx->raid.mu);
+
+    uint32_t k = raid_k_effective(ctx);
+    raid_wake_stripe_pages(ctx, &snap, k);
+    if (m->hdr.page_id != DSM_PAGE_ID_NONE) {
+        msi_page_wake(ctx, m->hdr.page_id);
+    }
 }
 
 /* --- Reconstruccion ------------------------------------------------------ */
@@ -1104,9 +1157,21 @@ static void raid_deliver_page(dsm_ctx_t *ctx, uint32_t page, uint32_t home,
             size_t n = dsm_pack_page_move(data, wire, ps);
             uint16_t status = DSM_ST_OK;
             uint32_t rx_len = 0;
-            int rc = dsm_net_rpc(ctx, home, MSG_PAGE_MOVE, page, 0,
+            int rc = DSM_ERR_NET;
+            for (uint32_t attempt = 0; attempt < DSM_RAID_MOVE_ATTEMPTS; attempt++) {
+                if (attempt > 0) {
+                    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+                    nanosleep(&ts, NULL);
+                }
+                status = DSM_ST_OK;
+                rx_len = 0;
+                rc = dsm_net_rpc(ctx, home, MSG_PAGE_MOVE, page, 0,
                                  DSM_ACCESS_READ, DSM_FLAG_HAS_DATA,
                                  wire, (uint32_t)n, &status, NULL, &rx_len);
+                if (rc == DSM_OK && status == DSM_ST_OK) break;
+                if (status != DSM_ST_NOT_HOME && status != DSM_ST_BUSY) break;
+                if (!membership_is_alive(ctx, home)) break;
+            }
             if (rc != DSM_OK || status != DSM_ST_OK) {
                 DSM_LOG_WARN("Paridad: traslado de la pagina %u al slot %u fallo (%d/%u)",
                              page, home, rc, status);
@@ -1131,6 +1196,7 @@ static void raid_deliver_page(dsm_ctx_t *ctx, uint32_t page, uint32_t home,
     if (home != ctx->memb.self_slot) {
         raid_send_word(ctx, home, MSG_DIR_DONE, sid, DSM_ST_OK, 0, 0, page);
     }
+    msi_page_wake(ctx, page);
 }
 
 /* XOR de todas las piezas reunidas. Con perdida de un dato, las piezas son
@@ -1175,15 +1241,34 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
         }
         if (!affected) continue;
 
-        pthread_mutex_lock(&ctx->raid.mu);
-        ctx->raid.stripes[sid].state = DSM_STRIPE_DEGRADED;
-        pthread_mutex_unlock(&ctx->raid.mu);
-
         /* Se recalculan los custodios despues de la baja. Toda consulta a
          * membresia ocurre antes de tomar el mutex de la franja. */
         stripe_rt_t s;
         raid_stripe_sync(ctx, sid, &s);
-        if (raid_stripe_leader(ctx, &s) != ctx->memb.self_slot) continue;
+
+        bool parity_loss = (lost == DSM_RAID_MAX_K);
+        bool old_parity_alive = (old_s.parity_slot != DSM_SLOT_NONE &&
+                                 old_s.parity_slot != slot &&
+                                 membership_is_alive(ctx, old_s.parity_slot));
+        uint32_t leader = (!parity_loss && old_parity_alive)
+                              ? old_s.parity_slot
+                              : raid_stripe_leader(ctx, &s);
+        if (leader != ctx->memb.self_slot) {
+            /* Si este nodo es el nuevo home de la pagina perdida y la paridad
+             * anterior sigue viva para reconstruirla, la franja permanece en
+             * REBUILD hasta recibir MSG_DIR_DONE del lider. */
+            bool awaiting_rebuild = (!parity_loss && old_parity_alive &&
+                                     lost < k &&
+                                     s.data_slot[lost] == ctx->memb.self_slot);
+            if (!awaiting_rebuild) {
+                pthread_mutex_lock(&ctx->raid.mu);
+                ctx->raid.stripes[sid].state = DSM_STRIPE_DEGRADED;
+                pthread_cond_broadcast(&ctx->raid.cond);
+                pthread_mutex_unlock(&ctx->raid.mu);
+                raid_wake_stripe_pages(ctx, &old_s, k);
+            }
+            continue;
+        }
 
         pthread_mutex_lock(&ctx->raid.mu);
         ctx->raid.stripes[sid].state = DSM_STRIPE_REBUILD;
@@ -1204,10 +1289,6 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
                            DSM_ST_OK, s.version, 0, s.data_page[0]);
         }
 
-        bool parity_loss = (lost == DSM_RAID_MAX_K);
-        bool old_parity_alive = (old_s.parity_slot != DSM_SLOT_NONE &&
-                                 old_s.parity_slot != slot &&
-                                 membership_is_alive(ctx, old_s.parity_slot));
         if (!parity_loss && !old_parity_alive) {
             /* La franja perdio su dato y la paridad anterior ya no esta: solo
              * la pagina del nodo caido se perdio de verdad, el resto sigue
@@ -1218,13 +1299,17 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
             }
             pthread_mutex_lock(&ctx->raid.mu);
             ctx->raid.stripes[sid].state = DSM_STRIPE_DEGRADED;
+            pthread_cond_broadcast(&ctx->raid.cond);
             pthread_mutex_unlock(&ctx->raid.mu);
+            raid_wake_stripe_pages(ctx, &old_s, k);
             continue;
         }
         if (parity_loss && s.parity_slot == DSM_SLOT_NONE) {
             pthread_mutex_lock(&ctx->raid.mu);
             ctx->raid.stripes[sid].state = DSM_STRIPE_DEGRADED;
+            pthread_cond_broadcast(&ctx->raid.cond);
             pthread_mutex_unlock(&ctx->raid.mu);
+            raid_wake_stripe_pages(ctx, &old_s, k);
             continue;
         }
 
@@ -1237,6 +1322,7 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
         uint32_t reqs[DSM_RAID_MAX_GATHER];
         uint32_t pages[DSM_RAID_MAX_GATHER];
         uint32_t srcs[DSM_RAID_MAX_GATHER];
+        uint32_t alt_srcs[DSM_RAID_MAX_GATHER];
         uint8_t kinds[DSM_RAID_MAX_GATHER];
         uint32_t ngather = 0;
         bool sent = true;
@@ -1248,6 +1334,10 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
             pidx[ngather] = -1;
             reqs[ngather] = 0;
             srcs[ngather] = old_s.data_slot[j];
+            alt_srcs[ngather] = s.data_slot[j];
+            if (srcs[ngather] == DSM_SLOT_NONE) {
+                srcs[ngather] = s.data_slot[j];
+            }
             pages[ngather] = old_s.data_page[j];
             kinds[ngather] = (uint8_t)DSM_STRIPE_READ_DATA;
             if (srcs[ngather] == DSM_SLOT_NONE ||
@@ -1265,33 +1355,83 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
         }
 
         if (sent && !parity_loss) {
-            pidx[ngather] = -1;
-            reqs[ngather] = 0;
-            srcs[ngather] = old_s.parity_slot;
-            pages[ngather] = old_s.data_page[0];
-            kinds[ngather] = (uint8_t)DSM_STRIPE_READ_PARITY;
-            if (srcs[ngather] == DSM_SLOT_NONE ||
-                srcs[ngather] == slot ||
-                !membership_is_alive(ctx, srcs[ngather]) ||
-                !raid_send_stripe_read(ctx, srcs[ngather], sid,
-                                       pages[ngather], kinds[ngather],
-                                       old_s.version,
-                                       gather + (size_t)ngather * ps,
-                                       &pidx[ngather], &reqs[ngather])) {
-                sent = false;
+            if (old_s.parity_slot == ctx->memb.self_slot) {
+                pthread_mutex_lock(&ctx->raid.mu);
+                uint8_t *frame = raid_parity_frame_locked(&ctx->raid, sid,
+                                                          false);
+                if (old_s.parity_frame_valid && frame) {
+                    memcpy(gather + (size_t)ngather * ps, frame, ps);
+                    pidx[ngather] = -1;
+                    reqs[ngather] = 0;
+                    srcs[ngather] = ctx->memb.self_slot;
+                    alt_srcs[ngather] = DSM_SLOT_NONE;
+                    pages[ngather] = old_s.data_page[0];
+                    kinds[ngather] = (uint8_t)DSM_STRIPE_READ_PARITY;
+                    ngather++;
+                } else if (old_s.version == 0u) {
+                    pidx[ngather] = -1;
+                    reqs[ngather] = 0;
+                    srcs[ngather] = ctx->memb.self_slot;
+                    alt_srcs[ngather] = DSM_SLOT_NONE;
+                    pages[ngather] = old_s.data_page[0];
+                    kinds[ngather] = (uint8_t)DSM_STRIPE_READ_PARITY;
+                    ngather++;
+                } else {
+                    sent = false;
+                }
+                pthread_mutex_unlock(&ctx->raid.mu);
             } else {
-                ngather++;
+                pidx[ngather] = -1;
+                reqs[ngather] = 0;
+                srcs[ngather] = old_s.parity_slot;
+                alt_srcs[ngather] = DSM_SLOT_NONE;
+                pages[ngather] = old_s.data_page[0];
+                kinds[ngather] = (uint8_t)DSM_STRIPE_READ_PARITY;
+                if (srcs[ngather] == DSM_SLOT_NONE ||
+                    srcs[ngather] == slot ||
+                    !membership_is_alive(ctx, srcs[ngather]) ||
+                    !raid_send_stripe_read(ctx, srcs[ngather], sid,
+                                           pages[ngather], kinds[ngather],
+                                           old_s.version,
+                                           gather + (size_t)ngather * ps,
+                                           &pidx[ngather], &reqs[ngather])) {
+                    sent = false;
+                } else {
+                    ngather++;
+                }
             }
         }
 
         bool have = (sent && ngather > 0);
         if (have) {
             for (uint32_t i = 0; i < ngather; i++) {
+                if (pidx[i] < 0) continue;
                 uint16_t status = DSM_ST_OK;
                 uint32_t rx_version = 0;
                 int wr = raid_pending_wait(ctx, pidx[i], reqs[i],
                                            ctx->cfg.request_timeout_ms,
                                            &status, &rx_version);
+                if (wr == DSM_OK && status == DSM_ST_NOT_HOME &&
+                    kinds[i] == DSM_STRIPE_READ_DATA &&
+                    alt_srcs[i] != DSM_SLOT_NONE &&
+                    alt_srcs[i] != srcs[i] &&
+                    alt_srcs[i] != slot &&
+                    membership_is_alive(ctx, alt_srcs[i])) {
+                    int apidx = -1;
+                    uint32_t areq = 0;
+                    if (raid_send_stripe_read(ctx, alt_srcs[i], sid,
+                                              pages[i], kinds[i],
+                                              old_s.version,
+                                              gather + (size_t)i * ps,
+                                              &apidx, &areq)) {
+                        wr = raid_pending_wait(ctx, apidx, areq,
+                                               ctx->cfg.request_timeout_ms,
+                                               &status, &rx_version);
+                        if (wr != DSM_OK) {
+                            raid_pending_cancel(ctx, apidx, areq);
+                        }
+                    }
+                }
                 if (wr != DSM_OK || status != DSM_ST_OK) {
                     have = false;
                     break;
@@ -1365,21 +1505,27 @@ static void raid_rebuild_run(dsm_ctx_t *ctx, uint32_t slot)
             if (parity_loss) {
                 ctx->raid.stripes[sid].parity_frame_valid = 0u;
             }
+            pthread_cond_broadcast(&ctx->raid.cond);
             pthread_mutex_unlock(&ctx->raid.mu);
+            raid_wake_stripe_pages(ctx, &old_s, k);
             continue;
         }
 
         atomic_fetch_add_explicit(&ctx->ctr.stripe_rebuilds, 1,
                                   memory_order_relaxed);
         pthread_mutex_lock(&ctx->raid.mu);
-        ctx->raid.stripes[sid].state = DSM_STRIPE_ACTIVE;
+        ctx->raid.stripes[sid].state = (s.parity_slot != DSM_SLOT_NONE)
+                                           ? DSM_STRIPE_ACTIVE
+                                           : DSM_STRIPE_DEGRADED;
         if (parity_loss) {
             ctx->raid.stripes[sid].parity_frame_valid = 1u;
             if (ctx->raid.stripes[sid].version < s.version + 1u) {
                 ctx->raid.stripes[sid].version = s.version + 1u;
             }
         }
+        pthread_cond_broadcast(&ctx->raid.cond);
         pthread_mutex_unlock(&ctx->raid.mu);
+        raid_wake_stripe_pages(ctx, &s, k);
     }
 }
 
@@ -1409,6 +1555,8 @@ static void *raid_rebuild_thread(void *arg)
         pthread_mutex_lock(&r->rebuild_mu);
         if (rebuild_qlen == 0) {
             r->rebuild_active = false;
+            r->rebuild_pending = false;
+            pthread_cond_broadcast(&r->rebuild_cv);
             pthread_mutex_unlock(&r->rebuild_mu);
             break;
         }
@@ -1423,6 +1571,85 @@ static void *raid_rebuild_thread(void *arg)
     return NULL;
 }
 
+void raid_mark_rebuilding(dsm_ctx_t *ctx, uint32_t slot)
+{
+    if (!ctx || slot >= MAX_NODES || !ctx->cfg.redundancy ||
+        !ctx->raid.stripes) return;
+
+    dsm_raid_t *r = &ctx->raid;
+    pthread_mutex_lock(&r->rebuild_mu);
+    r->rebuild_pending = true;
+    pthread_mutex_unlock(&r->rebuild_mu);
+
+    uint32_t k = raid_k_effective(ctx);
+    if (k < 2u) k = 2u;
+    if (k > DSM_RAID_MAX_K) k = DSM_RAID_MAX_K;
+
+    pthread_mutex_lock(&r->mu);
+    for (uint32_t sid = 0; sid < r->nstripes; sid++) {
+        stripe_rt_t *s = &r->stripes[sid];
+        bool affected = (s->parity_slot == slot);
+        for (uint32_t j = 0; j < k && !affected; j++) {
+            if (s->data_slot[j] == slot) affected = true;
+        }
+        if (affected) {
+            s->state = DSM_STRIPE_REBUILD;
+        }
+    }
+    pthread_mutex_unlock(&r->mu);
+}
+
+bool raid_page_rebuilding(dsm_ctx_t *ctx, uint32_t page)
+{
+    if (!ctx || !ctx->cfg.redundancy || !ctx->raid.stripes) return false;
+
+    dsm_raid_t *r = &ctx->raid;
+    uint32_t k = raid_k_effective(ctx);
+    if (k < 2u) k = 2u;
+    uint32_t sid = page / k;
+    if (sid >= r->nstripes) return false;
+
+    pthread_mutex_lock(&r->mu);
+    bool stripe_rebuilding = (r->stripes[sid].state == DSM_STRIPE_REBUILD);
+    pthread_mutex_unlock(&r->mu);
+    return stripe_rebuilding;
+}
+
+int raid_wait_page_ready(dsm_ctx_t *ctx, uint32_t page, uint32_t timeout_ms)
+{
+    if (!ctx || !ctx->cfg.redundancy || !ctx->raid.stripes) return DSM_OK;
+    (void)page;
+
+    dsm_raid_t *r = &ctx->raid;
+    uint32_t ms = timeout_ms ? timeout_ms : 10000u;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec  += (time_t)(ms / 1000u);
+    deadline.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+
+    int rc = DSM_OK;
+    pthread_mutex_lock(&r->rebuild_mu);
+    while ((r->rebuild_active || r->rebuild_pending) &&
+           atomic_load(&ctx->running)) {
+        int wr = pthread_cond_timedwait(&r->rebuild_cv, &r->rebuild_mu,
+                                        &deadline);
+        if (wr == ETIMEDOUT) {
+            rc = DSM_ERR_TIMEOUT;
+            break;
+        }
+        if (wr != 0 && wr != EINTR) {
+            rc = DSM_ERR_NET;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&r->rebuild_mu);
+    return rc;
+}
+
 void raid_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
 {
     if (!ctx || slot >= MAX_NODES || !ctx->cfg.redundancy ||
@@ -1435,11 +1662,10 @@ void raid_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
         pthread_mutex_unlock(&r->rebuild_mu);
         return;
     }
-    /* El hilo anterior ya declaró su inactividad al vaciarse la cola, pero su
-     * handle quedó sin unir. Se recoge antes de crear el nuevo, porque
-     * sobrescribirlo filtraría un hilo joinable. Tras su última liberación del
-     * mutex el hilo solo ejecuta su epílogo, de modo que unirlo aquí, con
-     * rebuild_mu tomada, no puede bloquear. */
+    /* Recoge el handle del hilo de reconstrucción ya terminado antes de
+     * lanzar el siguiente para evitar fugas de hilos joinables. Tras liberar
+     * rebuild_mu el hilo saliente solo ejecuta su retorno, así que el join no
+     * bloquea. */
     if (r->rebuild_thread) {
         pthread_join(r->rebuild_thread, NULL);
         r->rebuild_thread = 0;
@@ -1457,6 +1683,7 @@ void raid_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
         rebuild_qlen--;
         r->rebuild_active = false;
         r->rebuild_pending = (rebuild_qlen > 0);
+        pthread_cond_broadcast(&r->rebuild_cv);
         pthread_mutex_unlock(&r->rebuild_mu);
         DSM_LOG_WARN("Paridad: no se pudo iniciar el hilo de reconstruccion (%d)", rc);
         return;

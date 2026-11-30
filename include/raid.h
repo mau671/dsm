@@ -2,6 +2,8 @@
 #define DSM_RAID_H
 
 #include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include "wire.h"
 
@@ -67,9 +69,10 @@ typedef struct {
     uint8_t         **parity;
     uint32_t          nstripes;
     uint32_t          page_size;
-    uint32_t          k;
+    _Atomic uint32_t  k;
     uint32_t          next_pending;
     pthread_mutex_t   rebuild_mu;
+    pthread_cond_t    rebuild_cv;
     pthread_t         rebuild_thread;
     uint32_t          rebuild_slot;
     bool              rebuild_active;
@@ -94,7 +97,10 @@ int  raid_reconfigure(dsm_ctx_t *ctx);
 
 int  raid_on_write(dsm_ctx_t *ctx, uint32_t page,
                    const uint8_t *old_data, const uint8_t *new_data);
+void raid_mark_rebuilding(dsm_ctx_t *ctx, uint32_t slot);
 void raid_on_node_down(dsm_ctx_t *ctx, uint32_t slot);
+bool raid_page_rebuilding(dsm_ctx_t *ctx, uint32_t page);
+int  raid_wait_page_ready(dsm_ctx_t *ctx, uint32_t page, uint32_t timeout_ms);
 
 void raid_on_parity_delta(dsm_ctx_t *ctx, const dsm_msg_t *m);
 void raid_on_parity_ack(dsm_ctx_t *ctx, const dsm_msg_t *m);

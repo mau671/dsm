@@ -65,4 +65,8 @@ void dist_on_run(dsm_ctx_t *ctx, const dsm_msg_t *m);
 /* Registra un MSG_DIST_DONE recibido en el trabajo correspondiente. */
 void dist_on_done(dsm_ctx_t *ctx, const dsm_msg_t *m);
 
+/* Marca como fallidas las particiones pendientes asignadas a un trabajador
+ * caído para que collect/verify despierten sin agotar todo el plazo. */
+void dist_on_node_down(dsm_ctx_t *ctx, uint32_t slot);
+
 #endif /* DSM_DIST_H */

@@ -16,6 +16,7 @@ typedef struct {
     uint64_t *vpos;          /* Posición de cada vnode, ascendente */
     uint32_t *vslot;         /* Ranura dueña de la posición homóloga */
     uint32_t  n;             /* Vnodes actuales */
+    uint32_t  nslots;        /* Ranuras vivas distintas en el anillo */
     uint32_t  cap;           /* Capacidad reservada de vpos y vslot */
     uint64_t  epoch;         /* Época de membresía con la que se construyó */
     uint64_t  sig;           /* Firma de la membresía usada al construir */

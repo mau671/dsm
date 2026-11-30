@@ -586,6 +586,55 @@ void dist_on_done(dsm_ctx_t *ctx, const dsm_msg_t *m)
     pthread_mutex_unlock(&d->mu);
 }
 
+void dist_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
+{
+    if (!ctx || slot >= MAX_NODES) return;
+
+    dsm_dist_t *d = &ctx->dist;
+    bool changed = false;
+    uint32_t failed_parts = 0;
+
+    pthread_mutex_lock(&d->mu);
+    for (uint32_t j = 0; j < DSM_DIST_JOBS_MAX; j++) {
+        dist_job_slot_t *job = &d->jobs[j];
+        if (!job->active || job->done || !job->part_slot || !job->results) {
+            continue;
+        }
+        for (uint32_t p = 0; p < job->nparts; p++) {
+            if (job->part_slot[p] != slot) continue;
+
+            bool already = false;
+            for (uint32_t i = 0; i < job->received; i++) {
+                if (job->results[i].part_id == p) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already || job->received >= job->capacity) continue;
+
+            dsm_dist_result_t *r = &job->results[job->received++];
+            memset(r, 0, sizeof(*r));
+            r->slot    = slot;
+            r->part_id = p;
+            r->status  = (uint32_t)DSM_ERR_NODE_DOWN;
+            failed_parts++;
+            changed = true;
+        }
+        if (job->received >= job->nparts) {
+            job->done = true;
+        }
+    }
+    if (changed) {
+        dist_wake_all(d);
+    }
+    pthread_mutex_unlock(&d->mu);
+
+    if (failed_parts > 0) {
+        atomic_fetch_add_explicit(&ctx->ctr.dist_tasks_failed, failed_parts,
+                                  memory_order_relaxed);
+    }
+}
+
 /* --- Recogida y verificacion -------------------------------------------- */
 
 dsm_status_t dsm_dist_collect(uint32_t job_id, dsm_dist_result_t *out,
@@ -689,14 +738,19 @@ dsm_status_t dsm_dist_verify(uint32_t job_id, uint64_t expected_crc32,
     }
 
     /* Agregado del trabajo: XOR de los CRC32 de cada particion. XOR es
-     * conmutativo, asi que el valor no depende del orden de llegada. Una
-     * particion fallida aporta cero. */
+     * conmutativo, asi que el valor no depende del orden de llegada. Todas las
+     * particiones deben haber terminado con estado cero ademas de coincidir en
+     * CRC32. */
+    bool all_ok = (job->received == job->nparts);
     uint64_t aggregate = 0;
     for (uint32_t i = 0; i < job->received; i++) {
+        if (job->results[i].status != 0) {
+            all_ok = false;
+        }
         aggregate ^= job->results[i].crc32;
     }
 
-    *ok = (aggregate == expected_crc32);
+    *ok = all_ok && (aggregate == expected_crc32);
     pthread_mutex_unlock(&d->mu);
     return DSM_OK;
 }

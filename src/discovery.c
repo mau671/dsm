@@ -8,6 +8,8 @@
 #include "discovery.h"
 #include "dsm.h"
 #include "dsm_internal.h"
+#include "dist.h"
+#include "raid.h"
 #include "wire.h"
 #include "log.h"
 #include "util.h"
@@ -2544,8 +2546,12 @@ void membership_node_down_recover(dsm_ctx_t *ctx, uint32_t slot)
 {
     if (!ctx || slot >= MAX_NODES || slot == ctx->memb.self_slot) return;
 
+    if (ctx->cfg.redundancy) {
+        raid_mark_rebuilding(ctx, slot);
+    }
     msi_on_node_down(ctx, slot);
     sync_on_node_down(ctx, slot);
+    dist_on_node_down(ctx, slot);
     /* La membresia ya esta cerrada: raid_on_node_down consulta el anillo
      * antes de tomar el mutex de franja, sin invertir el orden de locks. */
     if (ctx->cfg.redundancy) {
@@ -2706,6 +2712,27 @@ static uint32_t query_collect_nodes(dsm_ctx_t *ctx, uint32_t first, uint32_t max
     return emitted;
 }
 
+static void query_emit_page_rec(dsm_ctx_t *ctx, uint32_t p,
+                                const page_local_t *snap, query_builder_t *b)
+{
+    uint32_t home = ring_home_of(ctx, p);
+
+    page_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.page_id    = p;
+    rec.home       = home;
+    rec.version    = snap->version;
+    rec.state      = snap->state;
+    rec.pend_inval = snap->pend_inval;
+    rec.pend_down  = snap->pend_down;
+    rec.pid        = snap->pid;
+    rec.order      = snap->order;
+
+    uint8_t raw[DSM_PAGE_REC_LEN];
+    dsm_pack_page_rec(&rec, raw);
+    query_builder_put(b, raw, sizeof(raw));
+}
+
 /* Copia hasta 'limit' páginas de la tabla local en el rango pedido. */
 static uint32_t query_collect_pages(dsm_ctx_t *ctx, uint32_t first, uint32_t max,
                                     query_builder_t *b)
@@ -2730,22 +2757,37 @@ static uint32_t query_collect_pages(dsm_ctx_t *ctx, uint32_t first, uint32_t max
         snap = *loc;
         dsm_mem_stripe_unlock(&ctx->mem, p);
 
-        uint32_t home = ring_home_of(ctx, p);
+        query_emit_page_rec(ctx, p, &snap, b);
+        emitted++;
+    }
+    return emitted;
+}
 
-        page_rec_t rec;
-        memset(&rec, 0, sizeof(rec));
-        rec.page_id    = p;
-        rec.home       = home;
-        rec.version    = snap.version;
-        rec.state      = snap.state;
-        rec.pend_inval = snap.pend_inval;
-        rec.pend_down  = snap.pend_down;
-        rec.pid        = snap.pid;
-        rec.order      = snap.order;
+static uint32_t query_collect_materialized(dsm_ctx_t *ctx, uint32_t first,
+                                           uint32_t max, query_builder_t *b,
+                                           uint8_t *out_more)
+{
+    uint32_t emitted = 0;
+    uint32_t total = ctx->mem.npages;
+    *out_more = 0;
+    if (first >= total) return 0;
 
-        uint8_t raw[DSM_PAGE_REC_LEN];
-        dsm_pack_page_rec(&rec, raw);
-        query_builder_put(b, raw, sizeof(raw));
+    for (uint32_t p = first; p < total; p++) {
+        page_local_t *loc = dsm_mem_local(&ctx->mem, p);
+        if (!loc) break;
+
+        page_local_t snap;
+        dsm_mem_stripe_lock(&ctx->mem, p);
+        snap = *loc;
+        dsm_mem_stripe_unlock(&ctx->mem, p);
+
+        if (snap.state == DSM_PAGE_I) continue;
+        if (emitted >= max) {
+            *out_more = 1;
+            break;
+        }
+
+        query_emit_page_rec(ctx, p, &snap, b);
         emitted++;
     }
     return emitted;
@@ -2780,6 +2822,21 @@ static uint16_t query_fill_global(dsm_ctx_t *ctx, query_builder_t *b)
 
 /* Tabla global de directorio: dsm_pages_global produce las filas con
  * propietario, proceso, orden, copyset y franja para el rango pedido. */
+static uint16_t query_status_from_rc(int rc)
+{
+    switch (rc) {
+    case DSM_OK:            return DSM_ST_OK;
+    case DSM_ERR_NO_SPACE:  return DSM_ST_NO_SPACE;
+    case DSM_ERR_INVALID:
+    case DSM_ERR_NOT_FOUND: return DSM_ST_INVALID;
+    case DSM_ERR_NODE_DOWN: return DSM_ST_NODE_DOWN;
+    case DSM_ERR_BUSY:
+    case DSM_ERR_AGAIN:
+    case DSM_ERR_TIMEOUT:   return DSM_ST_BUSY;
+    default:                return DSM_ST_BAD_STATE;
+    }
+}
+
 static uint16_t query_fill_dir(dsm_ctx_t *ctx, const query_req_t *q,
                                query_builder_t *b, uint32_t *out_count,
                                uint8_t *out_more)
@@ -2799,7 +2856,7 @@ static uint16_t query_fill_dir(dsm_ctx_t *ctx, const query_req_t *q,
     char *text = (char *)b->buf + b->len;
     size_t cap = b->cap - b->len;
     int rc = dsm_pages_global(q->first, rows, text, cap);
-    if (rc != DSM_OK) return (uint16_t)rc;
+    if (rc != DSM_OK) return query_status_from_rc(rc);
 
     size_t len = strlen(text);
     b->len += len;
@@ -2857,16 +2914,27 @@ static uint16_t query_fill_alloc(dsm_ctx_t *ctx, const query_req_t *q,
                 memset(&rec, 0, sizeof(rec));
                 rec.first_page = (uint32_t)start;
                 rec.npages     = (uint32_t)(end - start);
-                rec.slot       = ctx->memb.self_slot;
+                rec.slot       = DSM_SLOT_NONE;
                 rec.reserved   = DSM_ALLOC_REC_LIVE;
+                const alloc_block_t *match = NULL;
                 for (uint32_t k = 0; k < ctx->alloc.depth; k++) {
-                    alloc_block_t *blk = &ctx->alloc.stack[k];
+                    const alloc_block_t *blk = &ctx->alloc.stack[k];
                     if (blk->npages == 0 || blk->retiring) continue;
-                    if (blk->first_page != rec.first_page ||
-                        blk->npages != rec.npages) continue;
-                    rec.pid      = blk->pid;
-                    rec.alloc_id = blk->alloc_id;
-                    break;
+                    if (blk->first_page == rec.first_page &&
+                        blk->npages == rec.npages) {
+                        match = blk;
+                        break;
+                    }
+                    uint64_t b_end = (uint64_t)blk->first_page + blk->npages;
+                    if (!match && rec.first_page >= blk->first_page &&
+                        (uint64_t)rec.first_page < b_end) {
+                        match = blk;
+                    }
+                }
+                if (match) {
+                    rec.slot     = match->owner_slot;
+                    rec.pid      = match->pid;
+                    rec.alloc_id = match->alloc_id;
                 }
                 uint8_t raw[DSM_ALLOC_REC_LEN];
                 dsm_pack_alloc_rec(&rec, raw);
@@ -2923,8 +2991,30 @@ static uint16_t query_build_resp(dsm_ctx_t *ctx, const query_req_t *q,
         }
         break;
     case DSM_QUERY_PAGES:
-        count = query_collect_pages(ctx, q->first, max, b);
-        more = (q->first + count < ctx->mem.npages) ? 1 : 0;
+        if (q->scope == DSM_QUERY_LOCAL && q->reserved == 1u) {
+            uint32_t counts[7] = { ctx->mem.npages, 0, 0, 0, 0, 0, 0 };
+            for (uint32_t p = 0; p < ctx->mem.npages; p++) {
+                page_local_t *loc = dsm_mem_local(&ctx->mem, p);
+                if (!loc) break;
+                dsm_mem_stripe_lock(&ctx->mem, p);
+                uint8_t st = loc->state;
+                dsm_mem_stripe_unlock(&ctx->mem, p);
+                if (st < 6u) counts[1u + st]++;
+            }
+            for (uint32_t k = 0; k < 7u; k++) {
+                uint8_t raw[DSM_WIRE_WORD_LEN];
+                wire_word_t w = { .value = counts[k] };
+                dsm_pack_word(&w, raw);
+                query_builder_put(b, raw, sizeof(raw));
+            }
+            count = 7u;
+            more  = 0;
+        } else if (q->scope == DSM_QUERY_LOCAL && q->reserved == 2u) {
+            count = query_collect_materialized(ctx, q->first, max, b, &more);
+        } else {
+            count = query_collect_pages(ctx, q->first, max, b);
+            more  = (q->first + count < ctx->mem.npages) ? 1 : 0;
+        }
         break;
     case DSM_QUERY_DIR: {
         uint16_t st = query_fill_dir(ctx, q, b, &count, &more);
