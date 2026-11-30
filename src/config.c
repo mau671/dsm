@@ -318,8 +318,17 @@ int config_load(dsm_config_t *cfg, const char *path)
         fclose(f);
         return DSM_ERR_CONFIG;
     }
-    raw_buf[fsize] = '\0';
     fclose(f);
+
+    /* Un NUL dentro del archivo truncaria el cursor sin avisar: el nodo
+     * arrancaria con los valores anteriores al byte y un hash distinto al que
+     * el archivo parece declarar. Un archivo de texto no tiene NUL. */
+    if (fsize > 0 && memchr(raw_buf, '\0', fsize) != NULL) {
+        DSM_LOG_ERR("El archivo de configuración '%s' contiene un byte NUL", path);
+        free(raw_buf);
+        return DSM_ERR_CONFIG;
+    }
+    raw_buf[fsize] = '\0';
 
     /* Procesar linea por linea */
     uint64_t seen_keys = 0;
@@ -639,6 +648,25 @@ int config_validate(dsm_config_t *cfg)
 
     if (cfg->node_mem % cfg->page_size != 0 || cfg->node_mem < cfg->page_size) {
         DSM_LOG_ERR("NODE_MEM debe ser múltiplo de PAGE_SIZE y >= PAGE_SIZE");
+        return DSM_ERR_CONFIG;
+    }
+
+    /* mem_init deriva del presupuesto los marcos de respaldo con
+     * NODE_MEM * HOME_SLACK / 1000 / PAGE_SIZE. Un valor enorme desborda la
+     * multiplicacion o trunca el cociente a cero, con lo que el nodo anuncia
+     * memoria que luego no puede respaldar. */
+    if (cfg->home_slack_permille != 0 &&
+        cfg->node_mem > UINT64_MAX / cfg->home_slack_permille) {
+        DSM_LOG_ERR("NODE_MEM * HOME_SLACK desborda el cálculo de marcos");
+        return DSM_ERR_CONFIG;
+    }
+    uint64_t backing_budget =
+        cfg->node_mem * (uint64_t)cfg->home_slack_permille / 1000u;
+    uint64_t backing_pages = backing_budget / cfg->page_size;
+    if (backing_pages == 0 || backing_pages > UINT32_MAX) {
+        DSM_LOG_ERR("NODE_MEM produce %llu marcos de respaldo; el rango válido "
+                    "es 1 a %u",
+                    (unsigned long long)backing_pages, UINT32_MAX);
         return DSM_ERR_CONFIG;
     }
 

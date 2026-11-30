@@ -658,15 +658,27 @@ static int test_alloc_sync_state_and_invalidation(void)
     CHECK((uintptr_t)r2.ptr >= (uintptr_t)(ctx->mem.view + 5u * PAGE_BYTES));
     CHECK(ctx->alloc.map_synced == true);
 
-    /* Importar una vista de otro coordinador invalida map_synced. */
+    /* Un coordinador vigente no adopta el eco de su propio mapa: la marca de
+     * agua y los huecos locales siguen siendo la autoridad. */
+    uint32_t before = ctx->alloc.next_page;
     alloc_rec_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.reserved   = DSM_ALLOC_REC_WATERMARK;
     rec.slot       = 1u;
     rec.alloc_id   = 1u;
-    rec.first_page = 6u;
+    rec.first_page = before + 10u;
+    dsm_alloc_import(ctx, &rec, 1u);
+    CHECK(ctx->alloc.map_synced == true);
+    CHECK(ctx->alloc.next_page == before);
+
+    /* Un nodo que no coordina sí adopta la vista del coordinador. */
+    pthread_rwlock_wrlock(&ctx->memb.rw);
+    ctx->memb.nodes[0].is_client = 1;
+    pthread_rwlock_unlock(&ctx->memb.rw);
+    rec.first_page = before + 10u;
     dsm_alloc_import(ctx, &rec, 1u);
     CHECK(ctx->alloc.map_synced == false);
+    CHECK(ctx->alloc.next_page == before + 10u);
 
     close(c1);
     close(c2);

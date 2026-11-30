@@ -615,6 +615,17 @@ static int page_apply(dsm_ctx_t *ctx, uint32_t page, dsm_page_state_t state,
             page_done_broadcast(ctx, page);
             return DSM_OK;
         }
+        /* Un GRANT de escritura sin datos para un UPGRADE solo es válido si la
+         * copia S que el home conocía sigue presente. Si una invalidación la
+         * retiró mientras la respuesta estaba en vuelo, ascender a M dejaría
+         * la página con el contenido viejo o ceros: se descarta el permiso y el
+         * hilo reintenta el fallo, que volverá a pedir la página. */
+        if (state == DSM_PAGE_M && payload_len == 0 && current == DSM_PAGE_I) {
+            ctx->mem.local[page].state = DSM_PAGE_I;
+            dsm_mem_stripe_unlock(&ctx->mem, page);
+            page_done_broadcast(ctx, page);
+            return DSM_OK;
+        }
     }
     if (payload_len != 0) {
         dsm_mem_install_page(&ctx->mem, page, payload);
@@ -1188,6 +1199,7 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
     } else if (local_owner) {
         /* Antes de copiar, cerrar escritura impide que un hilo pierda el
          * valor que debe entregar al degradarse de M a S. */
+        bool have = false;
         dsm_mem_stripe_lock(&ctx->mem, page);
         uint8_t lstate = ctx->mem.local[page].state;
         if (lstate == DSM_PAGE_M || lstate == DSM_PAGE_S ||
@@ -1203,12 +1215,35 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
             if (lstate == DSM_PAGE_M) {
                 ctx->mem.local[page].state = DSM_PAGE_S;
             }
-            dsm_mem_stripe_unlock(&ctx->mem, page);
-        } else {
-            dsm_mem_stripe_unlock(&ctx->mem, page);
-            if (dsm_mem_backing_load(&ctx->mem, page, data) != DSM_OK) {
+            have = true;
+        }
+        dsm_mem_stripe_unlock(&ctx->mem, page);
+
+        if (!have && dsm_mem_backing_load(&ctx->mem, page, data) == DSM_OK) {
+            have = true;
+        }
+        if (!have) {
+            /* El directorio apunta a una copia M local que ya no existe, por
+             * ejemplo porque el bloque se liberó cuando el home ya había
+             * migrado. Mantener esa tenencia devolvería BUSY para siempre:
+             * se descarta y se recupera el contenido como una página sin
+             * copia (de otro par o en ceros si nunca se escribió). */
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            if (ctx->msi.dir[page].state == DSM_DIR_MODIFIED &&
+                ctx->msi.dir[page].owner == ctx->memb.self_slot) {
+                ctx->msi.dir[page].state = DSM_DIR_UNCACHED;
+                ctx->msi.dir[page].owner = DSM_SLOT_NONE;
+                memset(ctx->msi.dir[page].copyset, 0,
+                       sizeof(ctx->msi.dir[page].copyset));
+                if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
+            }
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+
+            bool known = true;
+            home_page_content(ctx, page, data, &known);
+            if (!known) {
                 free(data);
-                result = DSM_ERR_BUSY;
+                result = DSM_ERR_NET;
                 goto out;
             }
         }
@@ -1261,8 +1296,14 @@ static int home_local_fault(dsm_ctx_t *ctx, uint32_t page, bool write)
             /* En lectura la copia ya quedó aplicada y puede persistirse con
              * seguridad antes de publicar el directorio. El persist incluye
              * el delta de paridad cuando el contenido cambió respecto del
-             * marco. */
-            rc = home_persist_delta(ctx, page, data);
+             * marco. Un fallo de respaldo degrada la durabilidad; no debe
+             * convertir una lectura válida en un error terminal que termine
+             * el proceso del solicitante. */
+            int prc = home_persist_delta(ctx, page, data);
+            if (prc != DSM_OK) {
+                DSM_LOG_WARN("No se pudo persistir la página %u servida en "
+                             "lectura: %s", page, dsm_strerror(prc));
+            }
         }
         free(data);
         if (rc != DSM_OK) {
@@ -2386,23 +2427,49 @@ void msi_on_writeback(dsm_ctx_t *ctx, const dsm_msg_t *m)
                 status = DSM_ST_NO_SPACE;
             }
         } else {
-            /* Solo el dueño vigente de la concesión M puede persistir un
-             * writeback; un mensaje atrasado de una tenencia previa se rechaza
-             * para no sobreescribir el respaldo ni emitir un delta corrupto. */
+            /* Solo un dueño M puede persistir un writeback; un mensaje atrasado
+             * de una tenencia previa se rechaza para no sobreescribir el
+             * respaldo ni emitir un delta corrupto. Un dueño que quedó
+             * descolgado cuando el anillo movió el home sigue siendo la única
+             * copia escribible: si el directorio no tiene otro dueño M y el
+             * emisor está vivo, su contenido se acepta y se registra la
+             * tenencia. Sin esto, dsm_sync y el flush de salida rechazan la
+             * única versión válida y el nodo termina perdiendo escrituras. */
+            bool src_alive = owner_alive(ctx, m->hdr.src_slot);
+            bool owned = false;
+            bool orphan_owner = false;
             pthread_mutex_lock(&ctx->msi.dir_mu);
             dir_entry_t entry = ctx->msi.dir[page];
             uint32_t expected_tseq = ctx->msi.owner_tseq
                                          ? ctx->msi.owner_tseq[page] : 0;
-            bool valid = (entry.state == DSM_DIR_MODIFIED &&
-                          entry.owner == m->hdr.src_slot &&
-                          m->hdr.tseq != 0 &&
-                          (expected_tseq == 0 || m->hdr.tseq == expected_tseq));
+            owned = (entry.state == DSM_DIR_MODIFIED &&
+                     entry.owner == m->hdr.src_slot &&
+                     m->hdr.tseq != 0 &&
+                     (expected_tseq == 0 || m->hdr.tseq == expected_tseq));
+            orphan_owner = (!owned && src_alive && m->hdr.tseq != 0 &&
+                            entry.state != DSM_DIR_MODIFIED &&
+                            (entry.tseq == 0 || m->hdr.tseq >= entry.tseq));
             pthread_mutex_unlock(&ctx->msi.dir_mu);
 
-            if (!valid) {
+            if (!owned && !orphan_owner) {
                 status = DSM_ST_BAD_STATE;
             } else if (home_persist_delta(ctx, page, m->payload) != DSM_OK) {
                 status = DSM_ST_NO_SPACE;
+            } else if (orphan_owner) {
+                pthread_mutex_lock(&ctx->msi.dir_mu);
+                entry = ctx->msi.dir[page];
+                if (entry.state != DSM_DIR_MODIFIED) {
+                    entry.state = DSM_DIR_MODIFIED;
+                    entry.owner = m->hdr.src_slot;
+                    if (entry.tseq < m->hdr.tseq) entry.tseq = m->hdr.tseq;
+                    memset(entry.copyset, 0, sizeof(entry.copyset));
+                    copyset_set(&entry, m->hdr.src_slot);
+                    ctx->msi.dir[page] = entry;
+                    if (ctx->msi.owner_tseq) {
+                        ctx->msi.owner_tseq[page] = m->hdr.tseq;
+                    }
+                }
+                pthread_mutex_unlock(&ctx->msi.dir_mu);
             }
         }
 
@@ -2590,22 +2657,31 @@ void msi_on_node_down(dsm_ctx_t *ctx, uint32_t slot)
             if (have) {
                 uint32_t tseq = dir_tseq_next(ctx, page);
                 if (new_home == ctx->memb.self_slot) {
-                    if (dsm_mem_backing_store(&ctx->mem, page, data) != DSM_OK) {
+                    bool stored =
+                        dsm_mem_backing_store(&ctx->mem, page, data) == DSM_OK;
+                    dsm_mem_stripe_lock(&ctx->mem, page);
+                    uint8_t ls = ctx->mem.local[page].state;
+                    if (!stored && (ls == DSM_PAGE_S || ls == DSM_PAGE_M)) {
+                        /* Ya hay una copia local válida y no se pudo crear el
+                         * marco: se conserva tal cual y no se destruye. */
                         have = false;
-                        dsm_mem_stripe_lock(&ctx->mem, page);
-                        uint8_t ls = ctx->mem.local[page].state;
-                        dsm_mem_stripe_unlock(&ctx->mem, page);
-                        if (ls == DSM_PAGE_S || ls == DSM_PAGE_M) {
-                            transfer_failed = true;
-                        }
+                        transfer_failed = true;
                     } else {
-                        dsm_mem_stripe_lock(&ctx->mem, page);
+                        /* Sin respaldo, el contenido se conserva al menos en la
+                         * vista: el par que lo cedió ya relinquició su copia al
+                         * responder la sonda, así que descartarlo aquí destruiría
+                         * la última versión. */
+                        if (!stored) {
+                            DSM_LOG_WARN("Sin marco de respaldo para la página %u "
+                                         "durante la baja del slot %u; se conserva "
+                                         "en la vista", page, slot);
+                        }
                         dsm_mem_install_page(&ctx->mem, page, data);
                         (void)dsm_mem_set_prot(&ctx->mem, page, PROT_READ);
                         ctx->mem.local[page].state = DSM_PAGE_S;
                         ctx->mem.local[page].tseq_seen = tseq;
-                        dsm_mem_stripe_unlock(&ctx->mem, page);
                     }
+                    dsm_mem_stripe_unlock(&ctx->mem, page);
                 } else {
                     uint16_t status = DSM_ST_OK;
                     uint32_t rx_len = 0;
@@ -2828,6 +2904,18 @@ int msi_release_page(dsm_ctx_t *ctx, uint32_t page)
         }
         if (rc == DSM_OK && status == DSM_ST_OK) {
             page_invalidate_local(ctx, page);
+            /* Este nodo ya no custodia la página: su directorio local es una
+             * vista vieja de cuando era home y no debe sobrevivir a la
+             * liberación. Si el anillo vuelve a asignársela, el contenido se
+             * recupera como cualquier página sin copia. */
+            pthread_mutex_lock(&ctx->msi.dir_mu);
+            ctx->msi.dir[page].state = DSM_DIR_UNCACHED;
+            ctx->msi.dir[page].owner = DSM_SLOT_NONE;
+            memset(ctx->msi.dir[page].copyset, 0,
+                   sizeof(ctx->msi.dir[page].copyset));
+            if (ctx->msi.owner_tseq) ctx->msi.owner_tseq[page] = 0;
+            pthread_mutex_unlock(&ctx->msi.dir_mu);
+            home_remember(ctx, page, home);
             return DSM_OK;
         }
         if (rc == DSM_OK && status == DSM_ST_NO_SPACE) return DSM_ERR_NO_SPACE;

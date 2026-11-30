@@ -251,13 +251,14 @@ static int test_malformed_edge_inputs(void)
     CHECK(cfg.page_size == 4096);
     CHECK(cfg.port_min == 27600);
 
-    /* Contenido binario: NUL embebido corta el cursor, pero no debe crashear */
+    /* Contenido binario: un NUL embebido truncaria el cursor sin avisar y el
+     * nodo arrancaria con otros valores; se rechaza de forma explicita. */
     const uint8_t bin[] = { 'P','A','G','E','_','S','I','Z','E','=','4','0','9','6',
                             0x00, 0x01, 0x02, 0xFF };
     p = write_fixture_raw("binary.conf", bin, sizeof(bin), path);
     REQUIRE(p != NULL);
     int rc = config_load(&cfg, p);
-    CHECK(rc == DSM_OK || rc == DSM_ERR_CONFIG); /* nunca crash ni OK silencioso roto */
+    CHECK(rc == DSM_ERR_CONFIG);
 
     return 0;
 }
@@ -984,6 +985,9 @@ static int test_rig_limites_sistema(void)
     RIG_BAD("rig_mem_below_page.conf", "NODE_MEM = 2048\n");
     RIG_OK("rig_mem_one_page.conf", "NODE_MEM = 4096\n");
     RIG_OK("rig_mem_3pages.conf", "NODE_MEM = 12288\n");   /* no hace falta potencia de 2 */
+    /* Un NODE_MEM que desborda la cuenta de marcos se rechaza en vez de
+     * truncarse a cero marcos de respaldo. */
+    RIG_BAD("rig_mem_frames_overflow.conf", "NODE_MEM = 17592186044416\n");
 
     /* --- HOME_SLACK: >= 1.0 y como maximo 3 decimales significativos --- */
     RIG_BAD("rig_slack_095.conf", "HOME_SLACK = 0.95\n");

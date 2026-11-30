@@ -23,6 +23,32 @@ int dsm_mem_init(dsm_mem_t *m, const dsm_config_t *cfg)
     m->npages    = (uint32_t)(m->view_size / m->page_size);
     m->nstripes  = cfg->page_lock_stripes;
 
+    /* Respaldo físico de páginas home. Un cliente no custodia páginas, así que
+     * su presupuesto de marcos es cero: la vista y el alias se crean igual
+     * porque necesita acceder a la memoria de los nodos. La cuenta se hace
+     * antes de reservar para no dejar recursos a medias si el presupuesto es
+     * inválido. */
+    uint32_t backing_pages = 0;
+    if (!cfg->client_mode) {
+        /* Misma fórmula que config_validate, con saturaciones defensivas: un
+         * contexto de prueba puede saltarse la validación y no debe acabar con
+         * backing_pages = 0 (que dejaría al nodo sin respaldo) ni desbordar
+         * uint32_t. */
+        uint64_t budget = cfg->node_mem;
+        if (cfg->home_slack_permille > 1u &&
+            budget > UINT64_MAX / (uint64_t)cfg->home_slack_permille) {
+            budget = UINT64_MAX;
+        } else {
+            budget *= (uint64_t)cfg->home_slack_permille;
+        }
+        budget /= 1000u;
+        uint64_t frames = (m->page_size > 0) ? budget / m->page_size : 0;
+        if (frames == 0 || frames > UINT32_MAX) {
+            return DSM_ERR_CONFIG;
+        }
+        backing_pages = (uint32_t)frames;
+    }
+
     m->stripe_sems = calloc(m->nstripes, sizeof(sem_t));
     if (!m->stripe_sems) return DSM_ERR_MEM;
 
@@ -49,10 +75,6 @@ int dsm_mem_init(dsm_mem_t *m, const dsm_config_t *cfg)
     /* Respaldo físico de páginas home. Un cliente no custodia páginas, así que
      * su presupuesto de marcos es cero: la vista y el alias se crean igual
      * porque necesita acceder a la memoria de los nodos. */
-    uint32_t backing_pages = 0;
-    if (!cfg->client_mode) {
-        backing_pages = (uint32_t)((cfg->node_mem * cfg->home_slack_permille / 1000) / m->page_size);
-    }
     m->backing_pages = backing_pages;
     m->backing = calloc(m->backing_pages > 0 ? m->backing_pages : 1u, m->page_size);
     /* frames se indexa por página de la vista, no por marco: una página con
@@ -280,18 +302,24 @@ int dsm_mem_backing_store(dsm_mem_t *m, uint32_t page, const void *src)
 
 int dsm_mem_backing_load(dsm_mem_t *m, uint32_t page, void *dst)
 {
-    if (!dst || page >= m->npages) return DSM_ERR_INVALID;
+    if (!dst || !m->frames || !m->backing_state || page >= m->npages) {
+        return DSM_ERR_INVALID;
+    }
 
+    bool copied = false;
     pthread_mutex_lock(&m->frames_mu);
     uint32_t frame = m->frames[page];
     uint8_t state = m->backing_state[page];
     if (frame != DSM_PAGE_ID_NONE && state == DSM_BACKING_VALID) {
-        memcpy(dst, dsm_mem_frame_ptr(m, frame), m->page_size);
+        uint8_t *src = dsm_mem_frame_ptr(m, frame);
+        if (src) {
+            memcpy(dst, src, m->page_size);
+            copied = true;
+        }
     }
     pthread_mutex_unlock(&m->frames_mu);
 
-    return (frame == DSM_PAGE_ID_NONE || state != DSM_BACKING_VALID)
-               ? DSM_ERR_NOT_FOUND : DSM_OK;
+    return copied ? DSM_OK : DSM_ERR_NOT_FOUND;
 }
 
 bool dsm_mem_backing_has(dsm_mem_t *m, uint32_t page)
@@ -308,12 +336,16 @@ bool dsm_mem_backing_has(dsm_mem_t *m, uint32_t page)
  * estar respaldado por este nodo. */
 int dsm_mem_backing_drop(dsm_mem_t *m, uint32_t page)
 {
-    if (!m->frames || page >= m->npages) return DSM_ERR_INVALID;
+    if (!m->frames || !m->backing_state || !m->frame_used ||
+        page >= m->npages) {
+        return DSM_ERR_INVALID;
+    }
 
     pthread_mutex_lock(&m->frames_mu);
     uint32_t frame = m->frames[page];
-    if (frame != DSM_PAGE_ID_NONE) {
-        memset(dsm_mem_frame_ptr(m, frame), 0, m->page_size);
+    if (frame != DSM_PAGE_ID_NONE && frame < m->backing_pages) {
+        uint8_t *ptr = dsm_mem_frame_ptr(m, frame);
+        if (ptr) memset(ptr, 0, m->page_size);
         m->frame_used[frame] = 0;
         m->frames[page] = DSM_PAGE_ID_NONE;
     }

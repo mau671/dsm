@@ -846,7 +846,7 @@ int main(int argc, char **argv)
         if (!patron) {
             fprintf(stderr, "juego_vida: patrón desconocido '%s'\n", nombre_patron);
             uso(argv[0]);
-            return 2;
+            goto fallo;
         }
     }
 
@@ -856,23 +856,23 @@ int main(int argc, char **argv)
         fprintf(stderr, "juego_vida: dimensiones inválidas '%s' x '%s'; "
                         "el rango válido es 1 a %u\n",
                 posicional[0], posicional[1], LADO_MAXIMO);
-        return 2;
+        goto fallo;
     }
     if (ancho < LADO_MINIMO || alto < LADO_MINIMO) {
         fprintf(stderr, "juego_vida: el tablero debe medir al menos %u x %u\n",
                 LADO_MINIMO, LADO_MINIMO);
-        return 2;
+        goto fallo;
     }
     if ((uint64_t)ancho * alto > MAX_CELDAS) {
         fprintf(stderr, "juego_vida: %u x %u supera el máximo de %llu celdas\n",
                 ancho, alto, (unsigned long long)MAX_CELDAS);
-        return 2;
+        goto fallo;
     }
     if (!parsear_entero(posicional[2], MAX_GENERACIONES, &generaciones)) {
         fprintf(stderr, "juego_vida: número de generaciones inválido '%s'; "
                         "el rango válido es 1 a %u\n",
                 posicional[2], MAX_GENERACIONES);
-        return 2;
+        goto fallo;
     }
 
     uint32_t hilos = 4;
@@ -880,7 +880,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "juego_vida: número de hilos inválido '%s'; "
                         "el rango válido es 1 a %u\n",
                 posicional[3], MAX_HILOS);
-        return 2;
+        goto fallo;
     }
     /* Un hilo por fila como maximo: los hilos sobrantes no tendrian trabajo y
      * solo agregarian participantes a la barrera. */
@@ -898,11 +898,15 @@ int main(int argc, char **argv)
                 (unsigned long long)((uint64_t)ancho * alto),
                 (unsigned long long)((2 * (uint64_t)ancho * alto +
                                       UN_MIB - 1) / UN_MIB));
-        return 2;
+        goto fallo;
     }
 
     int resultado = procesar(conf, ancho, alto, generaciones, hilos, verificar,
                              patron, imagen);
     free(imagen);
     return resultado;
+
+fallo:
+    free(imagen);
+    return 2;
 }

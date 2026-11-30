@@ -240,6 +240,62 @@ static int test_on_writeback_rechaza_obsoleto(void)
     return 0;
 }
 
+/* Un dueño M que quedó descolgado cuando el anillo movió el home sigue siendo
+ * la única copia escribible: si el directorio no tiene otro dueño M, su
+ * writeback se persiste y se registra la tenencia. Sin esto, dsm_sync rechaza
+ * la única versión válida tras una migración de home. */
+static int test_on_writeback_acepta_dueno_descolgado(void)
+{
+    dsm_ctx_t *ctx = ctx_single_node_create();
+    REQUIRE(ctx != NULL);
+
+    pthread_rwlock_wrlock(&ctx->memb.rw);
+    ctx->memb.present[0] |= (uint8_t)(1u << 1u);
+    ctx->memb.nodes[1].slot      = 1u;
+    ctx->memb.nodes[1].state     = DSM_NODE_ALIVE;
+    ctx->memb.nodes[1].mem_pages = 8u;
+    memset(ctx->memb.nodes[1].uuid, 0x31, 16);
+    pthread_rwlock_unlock(&ctx->memb.rw);
+
+    uint32_t page = 7;
+    uint8_t *payload = malloc(PAGE_BYTES);
+    uint8_t *stored = malloc(PAGE_BYTES);
+    REQUIRE(payload != NULL && stored != NULL);
+    fill_pattern((uint32_t *)payload, 0x55550000u);
+
+    /* El nuevo home no conoce la página: el anillo se la acaba de asignar. */
+    ctx->msi.dir[page].state = DSM_DIR_UNCACHED;
+    ctx->msi.dir[page].owner = DSM_SLOT_NONE;
+    ctx->msi.dir[page].tseq  = 0;
+    ctx->msi.owner_tseq[page] = 0;
+
+    dsm_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.hdr.magic         = DSM_MAGIC;
+    msg.hdr.cluster_id    = ctx->cfg.cluster_id;
+    msg.hdr.proto_version = DSM_PROTO_VERSION;
+    msg.hdr.type          = MSG_WRITEBACK;
+    msg.hdr.src_slot      = 1;
+    msg.hdr.page_id       = page;
+    msg.hdr.tseq          = 7;
+    msg.hdr.payload_len   = PAGE_BYTES;
+    msg.hdr.flags         = DSM_FLAG_HAS_DATA;
+    msg.payload           = payload;
+
+    msi_on_writeback(ctx, &msg);
+
+    CHECK(dsm_mem_backing_load(&ctx->mem, page, stored) == DSM_OK);
+    CHECK(check_pattern((const uint32_t *)stored, 0x55550000u));
+    CHECK(ctx->msi.dir[page].state == DSM_DIR_MODIFIED);
+    CHECK(ctx->msi.dir[page].owner == 1);
+    CHECK(ctx->msi.owner_tseq[page] == 7);
+
+    free(stored);
+    free(payload);
+    ctx_single_node_destroy(ctx);
+    return 0;
+}
+
 /* Los marcos del respaldo se reparten sin repetirse y se recuperan al liberarlos. */
 static int test_marcos_respaldo_se_reutilizan(void)
 {
@@ -269,6 +325,7 @@ int main(void)
     RUN_TEST(test_writeback_actualiza_marco_existente);
     RUN_TEST(test_on_writeback_persiste_payload);
     RUN_TEST(test_on_writeback_rechaza_obsoleto);
+    RUN_TEST(test_on_writeback_acepta_dueno_descolgado);
     RUN_TEST(test_marcos_respaldo_se_reutilizan);
     printf("%d pruebas ejecutadas, %d fallos\n", g_tests, g_fails);
     return g_fails ? 1 : 0;

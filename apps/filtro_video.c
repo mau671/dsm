@@ -148,6 +148,7 @@ static bool escribir_completo(int fd, const void *src, size_t n)
             if (errno == EINTR) continue;
             return false;
         }
+        if (w == 0) return false;   /* sin avance: no reintentar en bucle */
         p += (size_t)w;
         restante -= (size_t)w;
     }
@@ -546,7 +547,14 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
 
-    if (argc == 6 && strcmp(argv[1], "--generar") == 0) {
+    if (argc >= 2 && strcmp(argv[1], "--generar") == 0) {
+        if (argc != 6) {
+            fprintf(stderr,
+                    "filtro_video: --generar requiere <archivo> <ancho> <alto> "
+                    "<cuadros>\n");
+            uso(argv[0]);
+            return 2;
+        }
         uint32_t ancho, alto, cuadros;
         if (!parsear_entero(argv[3], MAX_LADO, &ancho) ||
             !parsear_entero(argv[4], MAX_LADO, &alto) ||

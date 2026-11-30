@@ -723,7 +723,19 @@ void dsm_alloc_import(dsm_ctx_t *ctx, const alloc_rec_t *recs, uint32_t count)
 {
     if (!ctx || !recs || count == 0) return;
 
+    uint32_t self  = ctx->memb.self_slot;
+    uint32_t coord = alloc_coordinator_slot(ctx);
+
     pthread_mutex_lock(&ctx->alloc.mu);
+
+    /* El coordinador vigente es la autoridad del mapa. Un WELCOME de otro
+     * nodo es un eco —posiblemente atrasado— de la vista que él mismo
+     * difundió; adoptarlo invalidaría map_synced, borraría los huecos y
+     * forzaría un sondeo de marcas de agua en la siguiente reserva. */
+    if (ctx->alloc.map_valid && self < MAX_NODES && coord == self) {
+        pthread_mutex_unlock(&ctx->alloc.mu);
+        return;
+    }
 
     uint32_t origin = DSM_SLOT_NONE;
     uint32_t seq = 0;

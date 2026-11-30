@@ -76,6 +76,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* Abrir la salida con "wb" trunca el archivo: si apunta al mismo inodo que
+     * la entrada, la copia destruye el origen antes de leerlo. */
+    struct stat st_out;
+    if (stat(argv[2], &st_out) == 0 &&
+        st_out.st_dev == st.st_dev && st_out.st_ino == st.st_ino) {
+        fprintf(stderr,
+                "video_pack: la entrada y la salida son el mismo archivo '%s'\n",
+                argv[1]);
+        return 1;
+    }
+
     FILE *entrada = fopen(argv[1], "rb");
     if (!entrada) {
         fprintf(stderr, "video_pack: no se pudo abrir '%s'\n", argv[1]);
