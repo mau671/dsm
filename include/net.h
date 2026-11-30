@@ -73,6 +73,10 @@ int  net_init(dsm_ctx_t *ctx);
 void net_destroy(dsm_ctx_t *ctx);
 int  net_start_listener(dsm_ctx_t *ctx);
 int  net_stop_listener(dsm_ctx_t *ctx);
+/* Detiene solo el hilo de consultas. Se usa antes de liberar las estructuras
+ * que ese hilo consulta (RAID y directorio), dejando el listener vivo para
+ * completar los acuses de una reconstrucción en curso. */
+int  net_stop_queries(dsm_ctx_t *ctx);
 
 int  dsm_net_send(dsm_ctx_t *ctx, uint32_t dst, const msg_header_t *hdr, const void *payload);
 uint32_t dsm_net_next_req(dsm_ctx_t *ctx);

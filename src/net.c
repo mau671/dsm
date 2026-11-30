@@ -632,6 +632,26 @@ int net_start_listener(dsm_ctx_t *ctx)
     return DSM_OK;
 }
 
+int net_stop_queries(dsm_ctx_t *ctx)
+{
+    if (!ctx) return DSM_ERR_INVALID;
+    dsm_net_t *n = &ctx->net;
+    if (!n->query_started) return DSM_OK;
+
+    pthread_mutex_lock(&n->query_mu);
+    n->query_stopping = true;
+    pthread_cond_broadcast(&n->query_cv);
+    pthread_mutex_unlock(&n->query_mu);
+
+    int qjoin = pthread_join(n->query_thread, NULL);
+    n->query_started = false;
+    if (qjoin != 0) {
+        DSM_LOG_ERR("No se pudo unir el hilo de consultas: %s", strerror(qjoin));
+        return DSM_ERR_NET;
+    }
+    return DSM_OK;
+}
+
 int net_stop_listener(dsm_ctx_t *ctx)
 {
     dsm_net_t *n = &ctx->net;

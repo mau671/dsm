@@ -333,6 +333,7 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         raid_abort_waits(ctx);
         worker_stop(ctx);
         dist_destroy(ctx);
+        net_stop_queries(ctx);
         raid_shutdown(ctx);
         net_stop_listener(ctx);
         net_destroy(ctx);
@@ -364,6 +365,7 @@ dsm_status_t dsm_init(const char *conf_path, uint64_t node_mem_override)
         dispatcher_stop(ctx);
         worker_stop(ctx);
         dist_destroy(ctx);
+        net_stop_queries(ctx);
         raid_shutdown(ctx);
         net_stop_listener(ctx);
         net_destroy(ctx);
@@ -455,8 +457,10 @@ dsm_status_t dsm_finalize(void)
     /* 3. Anunciar salida con la red todavía viva. */
     discovery_leave(ctx);
 
-    /* 4. Unir el hilo de reconstruccion antes de cortar la red: puede estar
-     * esperando STRIPE_DATA y necesita el listener todavia vivo. */
+    /* 4. Detener las consultas antes de liberar RAID: el hilo de consultas
+     * recorre franjas y directorio y no debe sobrevivir a su destrucción.
+     * El listener sigue vivo para completar la reconstrucción. */
+    net_stop_queries(ctx);
     raid_shutdown(ctx);
 
     /* 5. Detener red */
